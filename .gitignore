@@ -1,0 +1,7 @@
+build/
+sim_pkg/
+.build-unicorn-tci/
+Vendor/
+*.xcodeproj/
+*.ipa
+.DS_Store

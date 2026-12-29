@@ -1,0 +1,59 @@
+name: NCTSimulator
+options:
+  bundleIdPrefix: com.ninecockpit
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  NCTSimulator:
+    type: application
+    platform: iOS
+    sources:
+      - path: NCTSimulator
+        excludes:
+          - "**/*.md"
+          - "Info.plist"
+    settings:
+      base:
+        INFOPLIST_FILE: NCTSimulator/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.ninecockpit.nctsimulator
+        PRODUCT_NAME: NCTSimulator
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_BITCODE: NO
+        SWIFT_OBJC_BRIDGING_HEADER: NCTSimulator/NCTSimulator-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/unicorn/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/unicorn/lib/$(PLATFORM_NAME)"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lunicorn"
+    scheme:
+      testTargets:
+        - NCTSimulatorTests
+
+  NCTSimulatorTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: NCTSimulatorTests
+    dependencies:
+      - target: NCTSimulator
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ninecockpit.nctsimulator.tests
+        GENERATE_INFOPLIST_FILE: YES
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/unicorn/include"

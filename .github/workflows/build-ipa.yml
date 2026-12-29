@@ -1,0 +1,118 @@
+name: Build NCT模拟器 iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Best Available Xcode & Show SDKs
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          BEST_XCODE=$(python3 - <<'PYEOF'
+          import glob, os, re
+          apps = glob.glob("/Applications/Xcode*.app")
+          def ver_key(p):
+              b = os.path.basename(p)
+              nums = [int(x) for x in re.findall(r"\d+", b)]
+              return tuple(nums) if nums else (0,)
+          apps.sort(key=ver_key, reverse=True)
+          print(apps[0] if apps else "")
+          PYEOF
+          )
+          if [[ -n "$BEST_XCODE" && -d "$BEST_XCODE/Contents/Developer" ]]; then
+            echo "Selecting Xcode: $BEST_XCODE"
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos
+
+      - name: Restore Cached Unicorn-TCI Static Libraries
+        uses: actions/cache@v4
+        with:
+          path: Vendor/unicorn
+          key: unicorn-tci-arm-e3f075a6-ios16-${{ runner.arch }}-v1-${{ hashFiles('scripts/build-unicorn-tci.sh') }}
+
+      - name: Build Zero-JIT Unicorn-TCI (iphoneos arm64 + iphonesimulator host arch)
+        run: |
+          brew install xcodegen cmake ninja
+          chmod +x scripts/build-unicorn-tci.sh
+          scripts/build-unicorn-tci.sh all
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run NCT Simulator Unit Tests
+        run: |
+          find_sim() {
+            xcrun simctl list devices available --json | python3 -c "import sys, json; devs = [d for r, ds in sorted(json.load(sys.stdin)['devices'].items(), reverse=True) if r.startswith('com.apple.CoreSimulator.SimRuntime.iOS-') for d in ds if d.get('isAvailable') and 'iPhone' in d.get('name','')]; print(devs[0]['udid'] if devs else '')"
+          }
+          SIM_ID=$(find_sim)
+          if [[ -z "$SIM_ID" ]]; then
+            for app in /Applications/Xcode*.app; do
+              if [[ -d "$app/Contents/Developer" ]]; then
+                CAND=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun simctl list devices available --json | python3 -c "import sys, json; devs = [d for r, ds in sorted(json.load(sys.stdin)['devices'].items(), reverse=True) if r.startswith('com.apple.CoreSimulator.SimRuntime.iOS-') for d in ds if d.get('isAvailable') and 'iPhone' in d.get('name','')]; print(devs[0]['udid'] if devs else '')")
+                if [[ -n "$CAND" ]]; then
+                  export DEVELOPER_DIR="$app/Contents/Developer"
+                  SIM_ID="$CAND"
+                  echo "Fallback simulator Xcode: $DEVELOPER_DIR"
+                  break
+                fi
+              fi
+            done
+          fi
+          if [[ -z "$SIM_ID" ]]; then
+            echo "ERROR: No available iPhone simulator runtime found."
+            exit 1
+          fi
+          echo "Using simulator: $SIM_ID"
+          xcodebuild test \
+            -project NCTSimulator.xcodeproj \
+            -scheme NCTSimulator \
+            -only-testing:NCTSimulatorTests \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Unsigned Release .app for iOS (arm64)
+        run: |
+          xcodebuild build \
+            -project NCTSimulator.xcodeproj \
+            -scheme NCTSimulator \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package Ad-hoc Signed NCTSimulator .ipa (Zero-JIT)
+        run: |
+          rm -rf sim_pkg
+          mkdir -p sim_pkg/Payload
+          cp -r build/Build/Products/Release-iphoneos/NCTSimulator.app sim_pkg/Payload/
+          codesign --force --sign - --timestamp=none sim_pkg/Payload/NCTSimulator.app
+          codesign --verify --verbose=2 sim_pkg/Payload/NCTSimulator.app
+          if nm -u sim_pkg/Payload/NCTSimulator.app/NCTSimulator | grep -q pthread_jit_write_protect; then
+            echo "ERROR: JIT symbol pthread_jit_write_protect found in NCTSimulator!"
+            exit 1
+          fi
+          (cd sim_pkg && zip -r -9 ../NCTSimulator-1.0.0-unsigned.ipa Payload)
+          ls -lh NCTSimulator-1.0.0-unsigned.ipa
+
+      - name: Upload NCTSimulator IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NCTSimulator-iOS-IPA
+          path: NCTSimulator-1.0.0-unsigned.ipa
+          retention-days: 30
