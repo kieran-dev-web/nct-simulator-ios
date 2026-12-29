@@ -50,7 +50,7 @@ fi
 UNICORN_SRC="${SRC_REPO}/unicorn-engine-sys-tci"
 # Patch qemu/tcg/tci.c to implement the 5 unimplemented host-memory sign/zero-extending loads
 # and cap DEFAULT_CODE_GEN_BUFFER_SIZE_1 in translate-all.c from 1 GiB to 8 MiB for iOS safety.
-python3 - "${UNICORN_SRC}/qemu/tcg/tci.c" "${UNICORN_SRC}/qemu/accel/tcg/translate-all.c" <<'PYEOF'
+python3 - "${UNICORN_SRC}/qemu/tcg/tci.c" "${UNICORN_SRC}/qemu/accel/tcg/translate-all.c" "${UNICORN_SRC}/CMakeLists.txt" <<'PYEOF'
 import sys
 
 tci_path, ta_path = sys.argv[1], sys.argv[2]
@@ -361,6 +361,35 @@ new_lines = (
 )
 open(tci_path, "w", encoding="utf-8").write("".join(new_lines))
 print(f"[unicorn-tci] Converted tci.c to threaded dispatch ({label_count} opcodes, {break_count} breaks, {cont_count} continues).")
+
+cm_path = sys.argv[3]
+cm = open(cm_path, "r", encoding="utf-8").read()
+old_cm = """    set(UNICORN_EXECUTION_MODE "")
+    if(UNICORN_INTERPRETER)
+        set(UNICORN_EXECUTION_MODE "--enable-interpreter")
+    else()
+        set(UNICORN_EXECUTION_MODE "--disable-interpreter")
+    endif()
+    execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/configure
+        --cc=${CMAKE_C_COMPILER}"""
+new_cm = """    set(UNICORN_EXECUTION_MODE "")
+    if(UNICORN_INTERPRETER)
+        set(UNICORN_EXECUTION_MODE "--enable-interpreter")
+    else()
+        set(UNICORN_EXECUTION_MODE "--disable-interpreter")
+    endif()
+    set(UNICORN_QEMU_CPU "")
+    if(UNICORN_TARGET_ARCH STREQUAL "aarch64")
+        set(UNICORN_QEMU_CPU "--cpu=aarch64")
+    endif()
+    execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/configure
+        --cc=${CMAKE_C_COMPILER}
+        ${UNICORN_QEMU_CPU}"""
+if old_cm not in cm:
+    raise SystemExit("Missing qemu/configure block in CMakeLists.txt")
+cm = cm.replace(old_cm, new_cm, 1)
+open(cm_path, "w", encoding="utf-8").write(cm)
+print("[unicorn-tci] Patched CMakeLists.txt for aarch64 cross-compilation.")
 PYEOF
 cp -R "${UNICORN_SRC}/include/unicorn" "${OUT_DIR}/include/"
 
