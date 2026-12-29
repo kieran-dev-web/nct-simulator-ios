@@ -51,6 +51,7 @@ jobs:
         with:
           path: Vendor/unicorn
           key: unicorn-dual-e3f075a6-ios16-v2-${{ hashFiles('scripts/build-unicorn-dual.sh') }}
+          save-always: true
 
       - name: Install Prebuilt XcodeGen & Verify CMake
         run: |

@@ -1749,8 +1749,8 @@ static bool init_worker(NCTSimContext *ctx, int idx, char *err, size_t err_cap) 
         return false;
     }
 
-    ctx->uc_api.ctl(w->uc, UC_CTL_IO_WRITE(UC_CTL_TCG_BUFFER_SIZE, 1), (uint32_t)WORKER_TCG_BUF_SIZE);
-    ctx->uc_api.ctl(w->uc, UC_CTL_IO_WRITE(UC_CTL_CPU_MODEL, 1), (int)UC_CPU_ARM_CORTEX_A7);
+    ctx->uc_api.ctl(w->uc, UC_CTL_WRITE(UC_CTL_TCG_BUFFER_SIZE, 1), (uint32_t)WORKER_TCG_BUF_SIZE);
+    ctx->uc_api.ctl(w->uc, UC_CTL_WRITE(UC_CTL_CPU_MODEL, 1), (int)UC_CPU_ARM_CORTEX_A7);
 
     /* Enable VFPv4 & NEON coprocessors (CP10 + CP11 full access + FPEXC.EN) */
     uint32_t cpacr = 0;
