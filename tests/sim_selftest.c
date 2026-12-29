@@ -494,6 +494,9 @@ int main(int argc, char **argv) {
         }
         if (f == 40) nct_sim_send_key(tci, 1, 0, 0); /* back */
         bool ok = nct_sim_render_frame_ex(tci, &in, 0.016f, (f == 0), fb_native, NCT_SIM_W * 4, true, &st);
+        if (!ok || st.had_error) {
+            fprintf(stderr, "ERROR frame %d: ok=%d had_error=%d msg=%s\n", f, ok ? 1 : 0, st.had_error ? 1 : 0, st.error_message);
+        }
         assert(ok && !st.had_error);
         tci_us_sum += st.total_us;
     }
