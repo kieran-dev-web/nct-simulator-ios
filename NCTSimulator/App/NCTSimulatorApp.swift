@@ -21,6 +21,9 @@ struct NCTSimulatorApp: App {
                     Haptics.light()
                 }
                 .onChange(of: scenePhase) { phase in
+                    if phase == .active {
+                        sim.refreshJITStatus()
+                    }
                     sim.setViewportActive(phase == .active)
                 }
 #if DEBUG

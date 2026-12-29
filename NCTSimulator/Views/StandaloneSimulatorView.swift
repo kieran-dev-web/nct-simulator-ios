@@ -18,17 +18,23 @@ struct StandaloneSimulatorView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let isPhoneLandscape = sim.isLoaded && geo.size.width > geo.size.height && geo.size.height < 520
+            let isLandscape = geo.size.width > geo.size.height
+            let isPhoneLandscape = sim.isLoaded && isLandscape && geo.size.height < 520
+            let isIPadLandscape = isLandscape && geo.size.height >= 520
 
             Group {
                 if isPhoneLandscape {
                     landscapeCockpitView
+                } else if isIPadLandscape {
+                    iPadSplitStudioView
                 } else {
-                    portraitMainView
+                    portraitStudioView
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(CockpitTheme.canvas.ignoresSafeArea())
             .onAppear {
+                sim.refreshJITStatus()
                 sim.restoreLastThemeIfPresent()
                 if sim.isLoaded && sim.isRunning {
                     sim.startLoop()
@@ -63,96 +69,189 @@ struct StandaloneSimulatorView: View {
         }
     }
 
-    // MARK: - Portrait / iPad Cockpit Workspace
+    // MARK: - Top Studio Header Bar
 
-    private var portraitMainView: some View {
-        NavigationStack {
+    private var studioHeaderBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Text("NCT模拟器")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(CockpitTheme.textPrimary)
+
+                Button {
+                    selectedPanel = .engine
+                    Haptics.light()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: sim.isUsingJIT ? "bolt.fill" : (sim.jitAvailable ? "bolt" : "cpu"))
+                            .font(.system(size: 10, weight: .bold))
+                        Text(sim.isUsingJIT ? "JIT" : (sim.jitAvailable ? "JIT就绪" : "TCI"))
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundStyle(sim.isUsingJIT ? CockpitTheme.accentButtonText : (sim.jitAvailable ? CockpitTheme.accent : CockpitTheme.textSecondary))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(sim.isUsingJIT ? CockpitTheme.accent : (sim.jitAvailable ? CockpitTheme.accentSoft : CockpitTheme.fieldBackground))
+                    .clipShape(Capsule())
+                }
+            }
+
+            Spacer()
+
+            Button {
+                showLibrary = true
+            } label: {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(CockpitTheme.textPrimary)
+                    .frame(width: 32, height: 32)
+                    .background(CockpitTheme.card)
+                    .clipShape(Circle())
+            }
+            .accessibilityLabel("主题库")
+
+            Button {
+                showFilePicker = true
+            } label: {
+                Label("导入", systemImage: "folder.badge.plus")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(CockpitTheme.accentButtonText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(CockpitTheme.accent)
+                    .clipShape(Capsule())
+            }
+
+            Menu {
+                if sim.isLoaded {
+                    Button {
+                        if let url = sim.exportScreenshotURL() {
+                            Haptics.success()
+                            sharePayload = SimSharePayload(items: [url])
+                        }
+                    } label: {
+                        Label("导出 854×480 截图", systemImage: "camera.viewfinder")
+                    }
+
+                    Button {
+                        sim.hotReloadCurrentTheme()
+                        Haptics.light()
+                    } label: {
+                        Label("热重载当前主题", systemImage: "arrow.clockwise")
+                    }
+
+                    Divider()
+                }
+
+                ForEach(AppAppearance.allCases) { mode in
+                    Button {
+                        appearanceRaw = mode.rawValue
+                    } label: {
+                        if appearanceRaw == mode.rawValue {
+                            Label(mode.title, systemImage: "checkmark")
+                        } else {
+                            Text(mode.title)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(CockpitTheme.textPrimary)
+                    .frame(width: 32, height: 32)
+                    .background(CockpitTheme.card)
+                    .clipShape(Circle())
+            }
+            .accessibilityLabel("更多选项")
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
+    }
+
+    // MARK: - Portrait Cockpit Studio (Pinned Live Stage + Scrollable Controls)
+
+    private var portraitStudioView: some View {
+        VStack(spacing: 0) {
+            studioHeaderBar
+
+            // Pinned non-scrolling Cockpit Stage + Handlebar
+            VStack(spacing: 8) {
+                CockpitPinnedStageView(
+                    sim: sim,
+                    emptySubtitle: "支持从「文件」、微信或隔空投送直接打开 .nct；开启 JIT 可跑满 60 FPS 原画",
+                    onImport: { showFilePicker = true },
+                    onFullscreen: { showFullscreen = true }
+                )
+
+                if sim.isLoaded {
+                    CockpitCompactHandlebarBar(sim: sim)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+
+            // Independently scrollable Control Deck below the pinned screen
             ScrollView {
-                VStack(spacing: 14) {
+                VStack(spacing: 12) {
+                    if let err = sim.loadError {
+                        CockpitErrorBanner(message: err)
+                    }
+
                     if sim.savedThemes.count > 1 {
                         quickSwitchBar
                     }
 
-                    CockpitScreenCardView(
+                    if sim.isLoaded || sim.packageReport != nil || selectedPanel == .engine {
+                        CockpitControlDeckCard(sim: sim, selectedPanel: $selectedPanel)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 2)
+                .padding(.bottom, 24)
+            }
+        }
+    }
+
+    // MARK: - iPad Split Studio (Left Pinned Stage, Right Control Deck)
+
+    private var iPadSplitStudioView: some View {
+        VStack(spacing: 0) {
+            studioHeaderBar
+
+            HStack(alignment: .top, spacing: 14) {
+                VStack(spacing: 10) {
+                    CockpitPinnedStageView(
                         sim: sim,
-                        emptySubtitle: "支持从「文件」、微信或隔空投送直接打开 .nct；NCT1 原包支持 854×480 零 JIT 实时交互，NCT4 支持结构体检",
-                        onImport: { showFilePicker = true }
+                        emptySubtitle: "支持从「文件」、微信或隔空投送直接打开 .nct；开启 JIT 可跑满 60 FPS 原画",
+                        onImport: { showFilePicker = true },
+                        onFullscreen: { showFullscreen = true }
                     )
+
+                    if sim.isLoaded {
+                        CockpitCompactHandlebarBar(sim: sim)
+                    }
+
+                    if sim.savedThemes.count > 1 {
+                        quickSwitchBar
+                    }
 
                     if let err = sim.loadError {
                         CockpitErrorBanner(message: err)
                     }
 
-                    if sim.isLoaded {
-                        CockpitRollerAndTabsCard(sim: sim)
-                    }
-
-                    if sim.isLoaded || sim.packageReport != nil {
-                        CockpitControlDeckCard(sim: sim, selectedPanel: $selectedPanel)
-                    }
+                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 28)
+                .frame(maxWidth: .infinity)
+
+                ScrollView {
+                    CockpitControlDeckCard(sim: sim, selectedPanel: $selectedPanel)
+                        .padding(.bottom, 20)
+                }
+                .frame(width: 380)
             }
-            .background(CockpitTheme.canvas.ignoresSafeArea())
-            .navigationTitle("NCT模拟器")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarLeading) {
-                    Button {
-                        showFilePicker = true
-                    } label: {
-                        Label("导入", systemImage: "folder.badge.plus")
-                            .font(.subheadline.weight(.semibold))
-                    }
-
-                    Button {
-                        showLibrary = true
-                    } label: {
-                        Image(systemName: "square.stack.3d.up")
-                    }
-                    .accessibilityLabel("主题库")
-                }
-
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Menu {
-                        ForEach(AppAppearance.allCases) { mode in
-                            Button {
-                                appearanceRaw = mode.rawValue
-                            } label: {
-                                if appearanceRaw == mode.rawValue {
-                                    Label(mode.title, systemImage: "checkmark")
-                                } else {
-                                    Text(mode.title)
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "circle.lefthalf.filled")
-                    }
-                    .accessibilityLabel("外观主题")
-
-                    if sim.isLoaded {
-                        Button {
-                            if let url = sim.exportScreenshotURL() {
-                                Haptics.success()
-                                sharePayload = SimSharePayload(items: [url])
-                            }
-                        } label: {
-                            Image(systemName: "camera.viewfinder")
-                        }
-                        .accessibilityLabel("导出截图")
-
-                        Button {
-                            showFullscreen = true
-                        } label: {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        }
-                        .accessibilityLabel("全屏预览")
-                    }
-                }
-            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
         }
     }
 
@@ -212,7 +311,7 @@ struct StandaloneSimulatorView: View {
             if showLandscapeHUD {
                 VStack {
                     HStack(spacing: 10) {
-                        FullscreenHUDPill(title: sim.themeDisplayName, speedKmh: Int(sim.speedKmh), stats: sim.hudStats)
+                        FullscreenHUDPill(title: sim.themeDisplayName, stats: sim.hudStats)
 
                         Spacer()
 

@@ -88,6 +88,18 @@ typedef enum {
     NCT_SIM_QUALITY_AUTO   = 3  /* 自动: 动态调节隔行相数与负载以稳住 60 FPS */
 } NCTSimQualityMode;
 
+typedef enum {
+    NCT_SIM_ENGINE_AUTO = 0, /* 自动: 检测到 JIT 权限优先用 JIT，否则自动降级 TCI */
+    NCT_SIM_ENGINE_TCI  = 1, /* 零 JIT (TCI): 无需任何权限，全设备兼容 */
+    NCT_SIM_ENGINE_JIT  = 2  /* 强制 JIT: 需先通过 TrollStore/StikDebug/SideJIT 开启 */
+} NCTSimEngineMode;
+
+typedef struct {
+    bool cs_debugged;
+    bool map_jit_ok;
+    bool jit_available;
+} NCTSimJITStatus;
+
 typedef struct {
     uint32_t api_version;
     uint32_t own_parts;
@@ -98,6 +110,7 @@ typedef struct {
     uint32_t fast_alloc_bytes;
     uint32_t hle_hook_count;
     bool two_segment;
+    bool using_jit;
     char name[64];
     char display_name[64];
     char author[64];
@@ -211,6 +224,7 @@ typedef struct {
     uint64_t update_us;
     uint64_t draw_us;
     uint64_t total_us;
+    float live_speed_kmh;
     uint8_t current_page;
     bool in_focus;
     uint8_t active_tab_index;
@@ -218,11 +232,24 @@ typedef struct {
     char error_message[160];
 } NCTSimFrameStats;
 
+/* Runtime JIT capability probe */
+void nct_sim_probe_jit_status(NCTSimJITStatus *out_status);
+
 /* Lifecycle */
 NCTSimContext *nct_sim_create(
     const uint8_t *nct_data,
     size_t nct_size,
     int32_t worker_count,
+    const NCTSimCallbacks *callbacks,
+    char *error_buf,
+    size_t error_buf_size
+);
+
+NCTSimContext *nct_sim_create_ex(
+    const uint8_t *nct_data,
+    size_t nct_size,
+    int32_t worker_count,
+    int32_t engine_mode,
     const NCTSimCallbacks *callbacks,
     char *error_buf,
     size_t error_buf_size

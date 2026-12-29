@@ -1,5 +1,6 @@
 #include "NCTSimulatorCore.h"
 #include "NCGGuestABI.h"
+#include "NCTUnicornLoader.h"
 
 #include <dispatch/dispatch.h>
 #include <math.h>
@@ -7,8 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-#include <unicorn/unicorn.h>
 
 /* ============================================================================
  * Fixed Guest Address Map (32-bit ARM Cortex-A7, zero-JIT Unicorn TCI)
@@ -148,6 +147,7 @@ struct NCTSimContext {
 
     WorkerVM workers[MAX_WORKERS];
     int worker_count;
+    NCTUnicornAPI uc_api;
 
     /* Theme pointers inside guest space */
     uint32_t theme_ptr;
@@ -195,6 +195,8 @@ struct NCTSimContext {
     uint64_t last_frame_us;
     float pending_dt;
     bool fb_is_bgra;
+    uint32_t pending_dirty[NCG_STRIPS];
+    uint32_t interlace_phase;
 
     /* Callbacks */
     NCTSimCallbacks cb;
@@ -705,7 +707,7 @@ static void hle_mask_common(
     if (cy0 >= cy1) return;
 
     ncg_g_rgb_t c = unpack_rgb_word(rgb_word);
-    int a_gain = alpha > 256 ? 256 : alpha;
+    int a_gain = alpha >= 255 ? 256 : alpha;
     uint8_t col_buf[480];
 
     for (int px = cx0; px < cx1; px++) {
@@ -984,7 +986,7 @@ static void hle_image(
     int cy1 = (y + img->h) < y1 ? (y + img->h) : y1;
     if (cy0 >= cy1) return;
 
-    int gain = alpha > 256 ? 256 : alpha;
+    int gain = alpha >= 255 ? 256 : alpha;
     int ih = img->h;
     size_t npx = (size_t)img->w * (size_t)ih;
 
@@ -1239,31 +1241,35 @@ static uint32_t hle_text_set_long(
     int32_t pen16 = 0;
     int used = 0;
     for (int i = 0; i < n_found; ) {
-        ncg_g_text_t *dst = &chunks[used++];
+        ncg_g_text_t *dst = &chunks[used];
         int cnt = 0;
         int16_t bx0 = 32767, bx1 = -32768, by0 = 32767, by1 = -32768;
         while (i < n_found && cnt < 24) {
             const ncg_g_glyph_t *g = found[i++];
             int32_t gx = start_x + ((pen16 + 8) >> 4) + g->dx;
             int32_t gy = baseline + g->dy;
+            pen16 += g->advance;
+            if (g->w <= 0 || g->h <= 0) {
+                continue;
+            }
             dst->m[cnt].px = f->px + g->offset;
             dst->m[cnt].w = g->w;
             dst->m[cnt].h = g->h;
             dst->m[cnt].fmt = f->fmt;
             dst->x[cnt] = (int16_t)gx;
             dst->y[cnt] = (int16_t)gy;
-            if (g->w > 0 && g->h > 0) {
-                if (gx < bx0) bx0 = (int16_t)gx;
-                if (gx + g->w > bx1) bx1 = (int16_t)(gx + g->w);
-                if (gy < by0) by0 = (int16_t)gy;
-                if (gy + g->h > by1) by1 = (int16_t)(gy + g->h);
-            }
-            pen16 += g->advance;
+            if (gx < bx0) bx0 = (int16_t)gx;
+            if (gx + g->w > bx1) bx1 = (int16_t)(gx + g->w);
+            if (gy < by0) by0 = (int16_t)gy;
+            if (gy + g->h > by1) by1 = (int16_t)(gy + g->h);
             cnt++;
         }
-        dst->count = (int16_t)cnt;
-        if (bx0 <= bx1 && by0 <= by1) {
-            dst->x0 = bx0; dst->x1 = bx1; dst->y0 = by0; dst->y1 = by1;
+        if (cnt > 0) {
+            dst->count = (int16_t)cnt;
+            if (bx0 <= bx1 && by0 <= by1) {
+                dst->x0 = bx0; dst->x1 = bx1; dst->y0 = by0; dst->y1 = by1;
+            }
+            used++;
         }
     }
     return (uint32_t)used;
@@ -1330,25 +1336,25 @@ static void stub_code_hook(uc_engine *uc, uint64_t address, uint32_t size, void 
     if (stub_id == STUB_HLE_DIRTY_ALL || stub_id == STUB_HLE_FILL || stub_id == STUB_HLE_FILL_ROWS) {
         int regs2[2] = { UC_ARM_REG_R0, UC_ARM_REG_R1 };
         void *ptrs2[2] = { &r0, &r1 };
-        uc_reg_read_batch(uc, regs2, ptrs2, 2);
+        ctx->uc_api.reg_read_batch(uc, regs2, ptrs2, 2);
     } else if (stub_id == STUB_HLE_ROUND_RECT || stub_id == STUB_HLE_LINE) {
         int regs8[8] = {
             UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
             UC_ARM_REG_S0, UC_ARM_REG_S1, UC_ARM_REG_S2, UC_ARM_REG_S3, UC_ARM_REG_S4
         };
         void *ptrs8[8] = { &r0, &r1, &r2, &fbits[0], &fbits[1], &fbits[2], &fbits[3], &fbits[4] };
-        uc_reg_read_batch(uc, regs8, ptrs8, 8);
+        ctx->uc_api.reg_read_batch(uc, regs8, ptrs8, 8);
     } else if (stub_id == STUB_HLE_ROUND_FRAME || stub_id == STUB_HLE_ARC) {
         int regs9[9] = {
             UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
             UC_ARM_REG_S0, UC_ARM_REG_S1, UC_ARM_REG_S2, UC_ARM_REG_S3, UC_ARM_REG_S4, UC_ARM_REG_S5
         };
         void *ptrs9[9] = { &r0, &r1, &r2, &fbits[0], &fbits[1], &fbits[2], &fbits[3], &fbits[4], &fbits[5] };
-        uc_reg_read_batch(uc, regs9, ptrs9, 9);
+        ctx->uc_api.reg_read_batch(uc, regs9, ptrs9, 9);
     } else {
         int base_regs[5] = { UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP };
         void *base_ptrs[5] = { &r0, &r1, &r2, &r3, &sp };
-        uc_reg_read_batch(uc, base_regs, base_ptrs, 5);
+        ctx->uc_api.reg_read_batch(uc, base_regs, base_ptrs, 5);
     }
 
     uint32_t ret0 = 0;
@@ -1712,10 +1718,10 @@ static void stub_code_hook(uc_engine *uc, uint64_t address, uint32_t size, void 
     }
 
     if (write_r0) {
-        uc_reg_write(uc, UC_ARM_REG_R0, &ret0);
+        ctx->uc_api.reg_write(uc, UC_ARM_REG_R0, &ret0);
     }
     if (write_r1) {
-        uc_reg_write(uc, UC_ARM_REG_R1, &ret1);
+        ctx->uc_api.reg_write(uc, UC_ARM_REG_R1, &ret1);
     }
 }
 
@@ -1736,41 +1742,42 @@ static bool init_worker(NCTSimContext *ctx, int idx, char *err, size_t err_cap) 
         return false;
     }
 
-    uc_err uerr = uc_open(UC_ARCH_ARM, UC_MODE_THUMB, &w->uc);
+    uc_err uerr = ctx->uc_api.open(UC_ARCH_ARM, UC_MODE_THUMB, &w->uc);
     if (uerr != UC_ERR_OK) {
-        snprintf(err, err_cap, "初始化 Unicorn ARMv7-TCI 失败 (%d: %s)", uerr, uc_strerror(uerr));
+        snprintf(err, err_cap, "初始化 Unicorn (%s) 失败 (%d: %s)",
+                 ctx->uc_api.is_jit ? "JIT" : "TCI", uerr, ctx->uc_api.strerror(uerr));
         return false;
     }
 
-    uc_ctl_set_tcg_buffer_size(w->uc, WORKER_TCG_BUF_SIZE);
-    uc_ctl_set_cpu_model(w->uc, UC_CPU_ARM_CORTEX_A7);
+    ctx->uc_api.ctl(w->uc, UC_CTL_IO_WRITE(UC_CTL_TCG_BUFFER_SIZE, 1), (uint32_t)WORKER_TCG_BUF_SIZE);
+    ctx->uc_api.ctl(w->uc, UC_CTL_IO_WRITE(UC_CTL_CPU_MODEL, 1), (int)UC_CPU_ARM_CORTEX_A7);
 
     /* Enable VFPv4 & NEON coprocessors (CP10 + CP11 full access + FPEXC.EN) */
     uint32_t cpacr = 0;
-    uc_reg_read(w->uc, UC_ARM_REG_C1_C0_2, &cpacr);
+    ctx->uc_api.reg_read(w->uc, UC_ARM_REG_C1_C0_2, &cpacr);
     cpacr |= (0xFu << 20);
-    uc_reg_write(w->uc, UC_ARM_REG_C1_C0_2, &cpacr);
+    ctx->uc_api.reg_write(w->uc, UC_ARM_REG_C1_C0_2, &cpacr);
 
     uint32_t fpexc = 0x40000000u;
-    uc_reg_write(w->uc, UC_ARM_REG_FPEXC, &fpexc);
+    ctx->uc_api.reg_write(w->uc, UC_ARM_REG_FPEXC, &fpexc);
 
     uint32_t fpscr = 0x00000000u;
-    uc_reg_write(w->uc, UC_ARM_REG_FPSCR, &fpscr);
+    ctx->uc_api.reg_write(w->uc, UC_ARM_REG_FPSCR, &fpscr);
 
     /* Zero-copy host-backed memory mappings */
-    if ((uerr = uc_mem_map_ptr(w->uc, GUEST_SEG1_BASE, GUEST_SEG1_SIZE, UC_PROT_ALL, ctx->seg1_mem)) != UC_ERR_OK ||
-        (uerr = uc_mem_map_ptr(w->uc, GUEST_SEG2_BASE, GUEST_SEG2_SIZE, UC_PROT_ALL, ctx->seg2_mem)) != UC_ERR_OK ||
-        (uerr = uc_mem_map_ptr(w->uc, GUEST_FAST_BASE, GUEST_FAST_SIZE, UC_PROT_READ | UC_PROT_WRITE, ctx->fast_mem)) != UC_ERR_OK ||
-        (uerr = uc_mem_map_ptr(w->uc, GUEST_MODEL_BASE, GUEST_MODEL_SIZE, UC_PROT_READ | UC_PROT_WRITE, ctx->model_mem)) != UC_ERR_OK ||
-        (uerr = uc_mem_map_ptr(w->uc, GUEST_STRIP_BASE, GUEST_STRIP_SIZE, UC_PROT_READ | UC_PROT_WRITE, w->strip_mem)) != UC_ERR_OK ||
-        (uerr = uc_mem_map_ptr(w->uc, GUEST_STACK_BASE, GUEST_STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE, w->stack_mem)) != UC_ERR_OK ||
-        (uerr = uc_mem_map_ptr(w->uc, GUEST_STUB_BASE, GUEST_STUB_SIZE, UC_PROT_READ | UC_PROT_EXEC, ctx->stub_mem)) != UC_ERR_OK) {
-        snprintf(err, err_cap, "映射模拟器内存失败 (%d: %s)", uerr, uc_strerror(uerr));
+    if ((uerr = ctx->uc_api.mem_map_ptr(w->uc, GUEST_SEG1_BASE, GUEST_SEG1_SIZE, UC_PROT_ALL, ctx->seg1_mem)) != UC_ERR_OK ||
+        (uerr = ctx->uc_api.mem_map_ptr(w->uc, GUEST_SEG2_BASE, GUEST_SEG2_SIZE, UC_PROT_ALL, ctx->seg2_mem)) != UC_ERR_OK ||
+        (uerr = ctx->uc_api.mem_map_ptr(w->uc, GUEST_FAST_BASE, GUEST_FAST_SIZE, UC_PROT_READ | UC_PROT_WRITE, ctx->fast_mem)) != UC_ERR_OK ||
+        (uerr = ctx->uc_api.mem_map_ptr(w->uc, GUEST_MODEL_BASE, GUEST_MODEL_SIZE, UC_PROT_READ | UC_PROT_WRITE, ctx->model_mem)) != UC_ERR_OK ||
+        (uerr = ctx->uc_api.mem_map_ptr(w->uc, GUEST_STRIP_BASE, GUEST_STRIP_SIZE, UC_PROT_READ | UC_PROT_WRITE, w->strip_mem)) != UC_ERR_OK ||
+        (uerr = ctx->uc_api.mem_map_ptr(w->uc, GUEST_STACK_BASE, GUEST_STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE, w->stack_mem)) != UC_ERR_OK ||
+        (uerr = ctx->uc_api.mem_map_ptr(w->uc, GUEST_STUB_BASE, GUEST_STUB_SIZE, UC_PROT_READ | UC_PROT_EXEC, ctx->stub_mem)) != UC_ERR_OK) {
+        snprintf(err, err_cap, "映射模拟器内存失败 (%d: %s)", uerr, ctx->uc_api.strerror(uerr));
         return false;
     }
 
-    /* Hook ONLY the stub page so normal guest instructions run at full TCI speed */
-    uerr = uc_hook_add(
+    /* Hook ONLY the stub page so normal guest instructions run at full speed */
+    uerr = ctx->uc_api.hook_add(
         w->uc, &w->stub_hook, UC_HOOK_CODE, (void *)stub_code_hook, w,
         GUEST_STUB_BASE, GUEST_STUB_BASE + STUB_COUNT * 4u - 1u
     );
@@ -1801,6 +1808,7 @@ static uc_err call_guest_fn(
         if (out_r0) *out_r0 = 0;
         return UC_ERR_OK;
     }
+    NCTSimContext *ctx = w->owner;
     uint32_t sp = GUEST_STACK_BASE + GUEST_STACK_SIZE - 16u; /* 8-byte aligned */
     uint32_t lr = GUEST_RET_SENTINEL | 1u;                   /* Thumb return sentinel */
     uint32_t cpsr = 0x00000030u;                             /* User + Thumb */
@@ -1810,14 +1818,14 @@ static uc_err call_guest_fn(
         UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2
     };
     void *vals[6] = { &cpsr, &sp, &lr, &a0, &a1, &a2 };
-    uc_reg_write_batch(w->uc, regs, vals, 6);
+    ctx->uc_api.reg_write_batch(w->uc, regs, vals, 6);
 
-    /* Pass count = 0 so Unicorn NEVER installs the global per-instruction hook_count_cb (10x-20x TCI speedup!) */
+    /* Pass count = 0 so Unicorn NEVER installs the global per-instruction hook_count_cb */
     (void)max_insns;
-    uc_err err = uc_emu_start(w->uc, (uint64_t)(fn_addr | 1u), (uint64_t)GUEST_RET_SENTINEL, 0, 0);
+    uc_err err = ctx->uc_api.emu_start(w->uc, (uint64_t)(fn_addr | 1u), (uint64_t)GUEST_RET_SENTINEL, 0, 0);
     if (out_r0) {
         uint32_t r0 = 0;
-        uc_reg_read(w->uc, UC_ARM_REG_R0, &r0);
+        ctx->uc_api.reg_read(w->uc, UC_ARM_REG_R0, &r0);
         *out_r0 = r0;
     }
     return err;
@@ -2316,8 +2324,7 @@ static void install_libncg_hle_patches(NCTSimContext *ctx, uint32_t code_bytes) 
         { STUB_HLE_LINE,       3008u, { 0xb5,0xee,0x40,0x2a,0x2d,0xe9,0xf0,0x4f,0x2d,0xed,0x10,0x8b,0xf1,0xee,0x10,0xfa,0xad,0xf2,0x4c,0x4d,0x0d,0xf2,0x1f,0x33 } },
         { STUB_HLE_IMAGE,         1812u, { 0x2d,0xe9,0xf0,0x4f,0x9d,0xb0,0x80,0x46,0x26,0x98,0x03,0x91,0x0e,0x92,0x00,0x28,0x16,0xdd,0xb1,0xf9,0x0c,0x50,0x08,0x46 } },
         { STUB_HLE_POLY,          3216u, { 0x2d,0xe9,0xf0,0x4f,0x2d,0xed,0x10,0x8b,0xad,0xf2,0x44,0x4d,0x1b,0xad,0x2b,0x60,0x0d,0xf2,0xb7,0x23,0x23,0xf0,0x0f,0x04 } },
-        { STUB_HLE_TEXT_SET_LONG,  522u, { 0x2d,0xe9,0xf0,0x4f,0x0f,0x1e,0x89,0xb0,0x16,0x46,0xdd,0xf8,0x48,0xb0,0xdd,0xf8,0x50,0x90,0x01,0x90,0x0b,0xdd,0x4f,0xf4 } },
-        { STUB_HLE_FIELD,           90u, { 0x2d,0xe9,0xf0,0x41,0x82,0xb0,0x44,0x68,0x06,0x46,0x83,0x68,0x0f,0x46,0x00,0x69,0xe5,0x1d,0x90,0x46,0x15,0xea,0x24,0x05 } }
+        { STUB_HLE_TEXT_SET_LONG,  522u, { 0x2d,0xe9,0xf0,0x4f,0x0f,0x1e,0x89,0xb0,0x16,0x46,0xdd,0xf8,0x48,0xb0,0xdd,0xf8,0x50,0x90,0x01,0x90,0x0b,0xdd,0x4f,0xf4 } }
     };
     if (code_bytes < 24u || code_bytes > GUEST_SEG1_SIZE) return;
     const size_t n_sigs = sizeof(sigs) / sizeof(sigs[0]);
@@ -2353,6 +2360,18 @@ NCTSimContext *nct_sim_create(
     const uint8_t *nct_data,
     size_t nct_size,
     int32_t worker_count,
+    const NCTSimCallbacks *callbacks,
+    char *error_buf,
+    size_t error_buf_size
+) {
+    return nct_sim_create_ex(nct_data, nct_size, worker_count, NCT_SIM_ENGINE_AUTO, callbacks, error_buf, error_buf_size);
+}
+
+NCTSimContext *nct_sim_create_ex(
+    const uint8_t *nct_data,
+    size_t nct_size,
+    int32_t worker_count,
+    int32_t engine_mode,
     const NCTSimCallbacks *callbacks,
     char *error_buf,
     size_t error_buf_size
@@ -2397,12 +2416,71 @@ NCTSimContext *nct_sim_create(
     ctx->auto_divisor = 2;
     ctx->auto_cool_frames = 0;
 
-    for (int i = 0; i < ctx->worker_count; i++) {
-        if (!init_worker(ctx, i, error_buf, error_buf_size)) {
+    NCTSimJITStatus jit_status;
+    nct_sim_probe_jit_status(&jit_status);
+
+    bool want_jit = false;
+    if (engine_mode == NCT_SIM_ENGINE_JIT) {
+        if (!jit_status.jit_available) {
+            set_err(error_buf, error_buf_size, "当前进程未启用 JIT（需通过 TrollStore / StikDebug / SideJIT 开启）。请先开启 JIT 或切换为「自动 / 零 JIT」。");
+            nct_sim_destroy(ctx);
+            return NULL;
+        }
+        want_jit = true;
+    } else if (engine_mode == NCT_SIM_ENGINE_AUTO) {
+        want_jit = jit_status.jit_available;
+    }
+
+    if (!nct_unicorn_load_backend(want_jit, &ctx->uc_api, error_buf, error_buf_size)) {
+        if (engine_mode == NCT_SIM_ENGINE_AUTO && want_jit) {
+            if (!nct_unicorn_load_backend(false, &ctx->uc_api, error_buf, error_buf_size)) {
+                nct_sim_destroy(ctx);
+                return NULL;
+            }
+        } else {
             nct_sim_destroy(ctx);
             return NULL;
         }
     }
+
+    bool workers_ok = true;
+    for (int i = 0; i < ctx->worker_count; i++) {
+        if (!init_worker(ctx, i, error_buf, error_buf_size)) {
+            workers_ok = false;
+            break;
+        }
+    }
+    if (!workers_ok) {
+        if (engine_mode == NCT_SIM_ENGINE_AUTO && ctx->uc_api.is_jit) {
+            /* Cleanly tear down JIT workers and fall back to zero-JIT TCI */
+            for (int i = 0; i < MAX_WORKERS; i++) {
+                if (ctx->workers[i].uc) {
+                    ctx->uc_api.close(ctx->workers[i].uc);
+                    ctx->workers[i].uc = NULL;
+                }
+                free(ctx->workers[i].strip_mem);
+                ctx->workers[i].strip_mem = NULL;
+                free(ctx->workers[i].stack_mem);
+                ctx->workers[i].stack_mem = NULL;
+            }
+            nct_unicorn_unload_backend(&ctx->uc_api);
+            if (!nct_unicorn_load_backend(false, &ctx->uc_api, error_buf, error_buf_size)) {
+                nct_sim_destroy(ctx);
+                return NULL;
+            }
+            for (int i = 0; i < ctx->worker_count; i++) {
+                if (!init_worker(ctx, i, error_buf, error_buf_size)) {
+                    nct_sim_destroy(ctx);
+                    return NULL;
+                }
+            }
+        } else {
+            nct_sim_destroy(ctx);
+            return NULL;
+        }
+    }
+
+    ctx->info.using_jit = ctx->uc_api.is_jit;
 
     /* Invoke theme->open(api) on worker 0 */
     ctx->first_open_flag = true;
@@ -2413,8 +2491,8 @@ NCTSimContext *nct_sim_create(
         uc_err uerr = call_guest_fn(&ctx->workers[0], ctx->theme_copy.open, api_addr, 0, 0, OPEN_INSN_LIMIT, &ok);
         if (uerr != UC_ERR_OK) {
             uint32_t pc = 0;
-            uc_reg_read(ctx->workers[0].uc, UC_ARM_REG_PC, &pc);
-            snprintf(error_buf, error_buf_size, "主题 open() 执行异常 (err=%d: %s, pc=0x%08x)", uerr, uc_strerror(uerr), pc);
+            ctx->uc_api.reg_read(ctx->workers[0].uc, UC_ARM_REG_PC, &pc);
+            snprintf(error_buf, error_buf_size, "主题 open() 执行异常 (err=%d: %s, pc=0x%08x)", uerr, ctx->uc_api.strerror(uerr), pc);
             nct_sim_destroy(ctx);
             return NULL;
         }
@@ -2439,13 +2517,14 @@ void nct_sim_destroy(NCTSimContext *ctx) {
     }
 
     for (int i = 0; i < MAX_WORKERS; i++) {
-        if (ctx->workers[i].uc) {
-            uc_close(ctx->workers[i].uc);
+        if (ctx->workers[i].uc && ctx->uc_api.close) {
+            ctx->uc_api.close(ctx->workers[i].uc);
             ctx->workers[i].uc = NULL;
         }
         free(ctx->workers[i].strip_mem);
         free(ctx->workers[i].stack_mem);
     }
+    nct_unicorn_unload_backend(&ctx->uc_api);
     free(ctx->seg1_mem);
     free(ctx->seg2_mem);
     free(ctx->fast_mem);
@@ -3005,9 +3084,10 @@ typedef struct {
 
 static void watchdog_stop_all(void *raw_ctx) {
     NCTSimContext *ctx = (NCTSimContext *)raw_ctx;
+    if (!ctx->uc_api.emu_stop) return;
     for (int i = 0; i < ctx->worker_count; i++) {
         if (ctx->workers[i].uc) {
-            uc_emu_stop(ctx->workers[i].uc);
+            ctx->uc_api.emu_stop(ctx->workers[i].uc);
         }
     }
 }
@@ -3026,7 +3106,7 @@ static void draw_worker_slice_fn(void *raw_ctx, size_t widx) {
         if (di >= dc->dirty_count) break;
 
         int si = dc->dirty_list[di];
-        uint32_t mask = ctx->model_mem->dirty.rows[si] & 0x3FFFFFFFu;
+        uint32_t mask = ctx->pending_dirty[si] & 0x3FFFFFFFu;
         int x0 = (NCG_W - 1) - si * NCG_STRIP;
         sa->strip.x0 = x0;
         sa->strip.core = (int32_t)(widx & 1u);
@@ -3049,7 +3129,7 @@ static void draw_worker_slice_fn(void *raw_ctx, size_t widx) {
                 int expected = 0;
                 if (__c11_atomic_compare_exchange_strong(&dc->has_err, &expected, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
                     dc->first_err = uerr;
-                    uc_reg_read(w->uc, UC_ARM_REG_PC, &dc->first_pc);
+                    ctx->uc_api.reg_read(w->uc, UC_ARM_REG_PC, &dc->first_pc);
                 }
                 return;
             }
@@ -3185,28 +3265,32 @@ bool nct_sim_render_frame_ex(
             if (uerr != UC_ERR_OK) {
                 if (watchdog) dispatch_source_cancel(watchdog);
                 uint32_t pc = 0;
-                uc_reg_read(ctx->workers[0].uc, UC_ARM_REG_PC, &pc);
+                ctx->uc_api.reg_read(ctx->workers[0].uc, UC_ARM_REG_PC, &pc);
                 st.had_error = true;
-                snprintf(st.error_message, sizeof(st.error_message), "update() 执行错误 (%d: %s @ 0x%08x)", uerr, uc_strerror(uerr), pc);
+                snprintf(st.error_message, sizeof(st.error_message), "update() 执行错误 (%d: %s @ 0x%08x)", uerr, ctx->uc_api.strerror(uerr), pc);
                 if (out_stats) *out_stats = st;
                 return false;
             }
         }
         uint64_t t_upd1 = monotonic_us();
         st.update_us = t_upd1 - t_upd0;
+
+        for (int i = 0; i < NCG_STRIPS; i++) {
+            ctx->pending_dirty[i] |= (ctx->model_mem->dirty.rows[i] & 0x3FFFFFFFu);
+        }
     }
 
     if (force_full || ctx->frame_index == 0) {
         for (int i = 0; i < NCG_STRIPS; i++) {
-            ctx->model_mem->dirty.rows[i] = 0x3FFFFFFFu;
+            ctx->pending_dirty[i] = 0x3FFFFFFFu;
         }
     }
 
-    /* Collect dirty strip indices (with optional interlacing in Smooth / Turbo modes) */
+    /* Collect accumulated dirty strip indices */
     int raw_dirty[NCG_STRIPS];
     int raw_count = 0;
     for (int si = 0; si < NCG_STRIPS; si++) {
-        if (ctx->model_mem->dirty.rows[si] & 0x3FFFFFFFu) {
+        if (ctx->pending_dirty[si] & 0x3FFFFFFFu) {
             raw_dirty[raw_count++] = si;
         }
     }
@@ -3214,7 +3298,8 @@ bool nct_sim_render_frame_ex(
     int dirty_list[NCG_STRIPS];
     int dirty_count = 0;
     int div = 1;
-    if (!force_full && ctx->frame_index > 0) {
+    bool discrete_change = (ctx->model_mem->model.changed & (NCG_M_PAGE | NCG_M_GEAR | NCG_M_ALERT | NCG_M_CALL | NCG_M_PERSONAL)) != 0;
+    if (!ctx->info.using_jit && !force_full && ctx->frame_index > 0 && !discrete_change) {
         if (ctx->quality_mode == NCT_SIM_QUALITY_SMOOTH) div = 2;
         else if (ctx->quality_mode == NCT_SIM_QUALITY_TURBO) div = 4;
         else if (ctx->quality_mode == NCT_SIM_QUALITY_AUTO) div = ctx->auto_divisor;
@@ -3222,21 +3307,21 @@ bool nct_sim_render_frame_ex(
 
     if (div <= 1 ||
         (div == 2 && raw_count <= 24) ||
-        (div >= 3 && raw_count <= 18)) {
+        (div >= 4 && raw_count <= 18)) {
         memcpy(dirty_list, raw_dirty, (size_t)raw_count * sizeof(int));
         dirty_count = raw_count;
-    } else if (div == 2 || div == 4) {
+    } else {
         int mask_div = div - 1;
-        int phase = (int)(ctx->frame_index & (uint32_t)mask_div);
+        int phase = (int)(ctx->interlace_phase & (uint32_t)mask_div);
+        ctx->interlace_phase++;
         for (int i = 0; i < raw_count; i++) {
             int si = raw_dirty[i];
             if ((si & mask_div) == phase) dirty_list[dirty_count++] = si;
         }
-    } else {
-        int phase = (int)(ctx->frame_index % (uint32_t)div);
-        for (int i = 0; i < raw_count; i++) {
-            int si = raw_dirty[i];
-            if ((si % div) == phase) dirty_list[dirty_count++] = si;
+        /* Ensure deferred strips still make progress even if phase hit an empty modulo */
+        if (dirty_count == 0 && raw_count > 0) {
+            memcpy(dirty_list, raw_dirty, (size_t)raw_count * sizeof(int));
+            dirty_count = raw_count;
         }
     }
     st.dirty_strips = (uint32_t)dirty_count;
@@ -3271,9 +3356,14 @@ bool nct_sim_render_frame_ex(
 
     if (dc.first_err != UC_ERR_OK) {
         st.had_error = true;
-        snprintf(st.error_message, sizeof(st.error_message), "draw() 执行错误 (%d: %s @ 0x%08x)", dc.first_err, uc_strerror(dc.first_err), dc.first_pc);
+        snprintf(st.error_message, sizeof(st.error_message), "draw() 执行错误 (%d: %s @ 0x%08x)", dc.first_err, ctx->uc_api.strerror(dc.first_err), dc.first_pc);
         if (out_stats) *out_stats = st;
         return false;
+    }
+
+    /* Clear pending_dirty ONLY for strips that were actually drawn this frame */
+    for (int i = 0; i < dirty_count; i++) {
+        ctx->pending_dirty[dirty_list[i]] = 0;
     }
 
     if (out_pixels) {
@@ -3290,16 +3380,17 @@ bool nct_sim_render_frame_ex(
 
     st.frame_index = ctx->frame_index;
     st.total_us = monotonic_us() - t_start;
+    st.live_speed_kmh = input->speed_kmh;
     ctx->last_frame_us = st.total_us;
 
-    if (ctx->quality_mode == NCT_SIM_QUALITY_AUTO && !force_full) {
+    if (ctx->quality_mode == NCT_SIM_QUALITY_AUTO && !force_full && !ctx->info.using_jit) {
         if (st.total_us > 15500ull && ctx->auto_divisor < 4) {
-            ctx->auto_divisor++;
+            ctx->auto_divisor = (ctx->auto_divisor < 2) ? 2 : 4;
             ctx->auto_cool_frames = 0;
         } else if (st.total_us < 9500ull && ctx->auto_divisor > 1) {
             ctx->auto_cool_frames++;
             if (ctx->auto_cool_frames >= 30) {
-                ctx->auto_divisor--;
+                ctx->auto_divisor = (ctx->auto_divisor > 2) ? 2 : 1;
                 ctx->auto_cool_frames = 0;
             }
         } else {
