@@ -347,6 +347,8 @@ safe_jit_h = """#ifndef TCG_APPLE_JIT_H
 typedef bool (*uc_jit_supported_fn_t)(void);
 typedef void (*uc_jit_protect_fn_t)(int);
 
+static __thread int uc_tls_jit_exec = 1;
+
 static inline bool uc_ios_jit_supported(void) {
     static int state = -1;
     if (state < 0) {
@@ -357,8 +359,8 @@ static inline bool uc_ios_jit_supported(void) {
 }
 
 QEMU_UNUSED_FUNC static inline uint8_t thread_mask(void) { return 0; }
-QEMU_UNUSED_FUNC static inline bool thread_writeable(void) { return true; }
-QEMU_UNUSED_FUNC static inline bool thread_executable(void) { return true; }
+QEMU_UNUSED_FUNC static inline bool thread_writeable(void) { return uc_tls_jit_exec == 0; }
+QEMU_UNUSED_FUNC static inline bool thread_executable(void) { return uc_tls_jit_exec != 0; }
 static inline void assert_executable(bool executable) { (void)executable; }
 
 static inline void jit_write_protect(int enabled) {
@@ -370,6 +372,7 @@ static inline void jit_write_protect(int enabled) {
         }
         resolved = true;
     }
+    uc_tls_jit_exec = enabled ? 1 : 0;
     if (fn) {
         fn(enabled);
     }
@@ -406,22 +409,29 @@ static inline void jit_write_protect(int enabled) { (void)enabled; }
 open(jit_h_path, "w", encoding="utf-8").write(safe_jit_h)
 print("[unicorn-dual] Patched tcg-apple-jit.h for safe iOS dlsym JIT.")
 
-# 4. Patch qemu/configure: enable HAVE_PTHREAD_JIT_PROTECT on Darwin JIT even with iOS SDK headers
+# 4. Patch qemu/configure: remove macOS-only IOKit link flag & enable HAVE_PTHREAD_JIT_PROTECT on Darwin JIT
 cfg = open(cfg_path, "r", encoding="utf-8").read()
-old_pjp = """  if [ "$darwin" = "yes" ]   && [ "$interpreter" = "no" ] ; then
-    cat > $TMPC << EOF
-  #include <pthread.h>
-  int main() { pthread_jit_write_protect_supported_np(); return 0;}
-  EOF
-    if ! compile_prog ""; then
-      have_pthread_jit_protect='no'
-    else
-      have_pthread_jit_protect='yes'
-    fi
-  fi"""
-new_pjp = """  if [ "$darwin" = "yes" ] && [ "$interpreter" = "no" ] ; then
+old_iokit = """  QEMU_LDFLAGS="-framework CoreFoundation -framework IOKit $QEMU_LDFLAGS"
+  libs_softmmu="-F/System/Library/Frameworks -framework -framework IOKit $libs_softmmu\""""
+new_iokit = """  QEMU_LDFLAGS="-framework CoreFoundation $QEMU_LDFLAGS"
+  libs_softmmu="" """
+if old_iokit in cfg:
+    cfg = cfg.replace(old_iokit, new_iokit.rstrip(), 1)
+
+old_pjp = """if [ "$darwin" = "yes" ]   && [ "$interpreter" = "no" ] ; then
+  cat > $TMPC << EOF
+#include <pthread.h>
+int main() { pthread_jit_write_protect_supported_np(); return 0;}
+EOF
+  if ! compile_prog ""; then
+    have_pthread_jit_protect='no'
+  else
     have_pthread_jit_protect='yes'
-  fi"""
+  fi
+fi"""
+new_pjp = """if [ "$darwin" = "yes" ] && [ "$interpreter" = "no" ] ; then
+  have_pthread_jit_protect='yes'
+fi"""
 if old_pjp not in cfg:
     raise SystemExit("Missing pthread_jit_protect check in qemu/configure")
 cfg = cfg.replace(old_pjp, new_pjp, 1)
@@ -490,23 +500,7 @@ build_framework() {
     local cc_wrap="${build_dir}/cc-wrapper.sh"
     cat > "${cc_wrap}" <<EOF
 #!/bin/sh
-args=""
-skip_next=0
-for arg in "\$@"; do
-  if [ "\$skip_next" = "1" ]; then
-    skip_next=0
-    continue
-  fi
-  case "\$arg" in
-    -m64|-mcx16) continue ;;
-    -arch) skip_next=1; continue ;;
-    x86_64) continue ;;
-    -framework) skip_next=1; continue ;;
-    CoreFoundation|IOKit) continue ;;
-  esac
-  args="\$args \$arg"
-done
-exec $(xcrun -f clang) -arch arm64 -target arm64-apple-ios16.0 -isysroot "${sdk_path}" \$args
+exec $(xcrun -f clang) -arch arm64 -target arm64-apple-ios16.0 -isysroot "${sdk_path}" "\$@"
 EOF
     chmod +x "${cc_wrap}"
 

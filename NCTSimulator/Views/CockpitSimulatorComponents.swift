@@ -1,3 +1,4 @@
+import Metal
 import QuartzCore
 import SwiftUI
 import UIKit
@@ -1010,7 +1011,9 @@ final class CockpitMetalHostView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if !usesMetal {
+        if usesMetal, let ml = layer as? CAMetalLayer {
+            ml.drawableSize = CGSize(width: Int(NCT_SIM_W), height: Int(NCT_SIM_H))
+        } else {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             fallbackLayer.frame = bounds

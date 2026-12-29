@@ -426,14 +426,15 @@ final class CockpitFramePresenter {
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
     private let stagingTexture: MTLTexture?
+    nonisolated let isMetalReady: Bool
 
     private(set) var latestBufferPtr: UnsafeRawPointer? = nil
     private var latestCGImage: CGImage? = nil
 
     init() {
         let dev = MTLCreateSystemDefaultDevice()
-        self.device = dev
-        self.commandQueue = dev?.makeCommandQueue()
+        let queue = dev?.makeCommandQueue()
+        let tex: MTLTexture?
         if let dev {
             let desc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm,
@@ -443,14 +444,14 @@ final class CockpitFramePresenter {
             )
             desc.usage = [.shaderRead]
             desc.storageMode = .shared
-            self.stagingTexture = dev.makeTexture(descriptor: desc)
+            tex = dev.makeTexture(descriptor: desc)
         } else {
-            self.stagingTexture = nil
+            tex = nil
         }
-    }
-
-    var isMetalReady: Bool {
-        device != nil && commandQueue != nil && stagingTexture != nil
+        self.device = dev
+        self.commandQueue = queue
+        self.stagingTexture = tex
+        self.isMetalReady = (dev != nil && queue != nil && tex != nil)
     }
 
     func attachMetal(_ layer: CAMetalLayer) {
@@ -458,14 +459,13 @@ final class CockpitFramePresenter {
             layer.device = device
         }
         layer.pixelFormat = .bgra8Unorm
-        layer.framebufferOnly = true
+        layer.framebufferOnly = false
         layer.presentsWithTransaction = false
+        layer.allowsNextDrawableTimeout = true
+        layer.maximumDrawableCount = 3
         layer.isOpaque = true
         layer.contentsGravity = .resizeAspect
         layer.drawableSize = CGSize(width: Int(NCT_SIM_W), height: Int(NCT_SIM_H))
-        if #available(iOS 16.0, *) {
-            layer.displaySyncEnabled = true
-        }
         if !metalLayers.contains(layer) {
             metalLayers.add(layer)
         }
@@ -512,8 +512,16 @@ final class CockpitFramePresenter {
 
     private func presentMetalFrame(ptr: UnsafeRawPointer, bytesPerRow: Int) {
         guard let queue = commandQueue, let tex = stagingTexture else { return }
-        let targets = metalLayers.allObjects
-        guard !targets.isEmpty else { return }
+        let activeTargets = metalLayers.allObjects.filter { layer in
+            guard layer.superlayer != nil, layer.bounds.width >= 2, layer.bounds.height >= 2 else {
+                return false
+            }
+            if let hostView = layer.delegate as? UIView {
+                return hostView.window != nil && !hostView.isHidden
+            }
+            return true
+        }
+        guard !activeTargets.isEmpty else { return }
 
         renderLock.lock()
         defer { renderLock.unlock() }
@@ -521,7 +529,7 @@ final class CockpitFramePresenter {
         let region = MTLRegionMake2D(0, 0, Int(NCT_SIM_W), Int(NCT_SIM_H))
         tex.replace(region: region, mipmapLevel: 0, withBytes: ptr, bytesPerRow: bytesPerRow)
 
-        for layer in targets {
+        for layer in activeTargets {
             guard let drawable = layer.nextDrawable(),
                   let cmd = queue.makeCommandBuffer(),
                   let blit = cmd.makeBlitCommandEncoder() else {
@@ -574,6 +582,7 @@ private final class SimRuntimeHolder {
     let frameByteCount = Int(NCT_SIM_W * NCT_SIM_H * 4)
     let ringBuffers: [UnsafeMutableRawPointer]
     var ringIndex: Int = 0
+    var useMetal: Bool = false
 
     let stateLock = NSLock()
     var snapshot = SimInputSnapshot()
@@ -743,6 +752,7 @@ final class NCTSimulatorViewModel: ObservableObject {
     }
 
     init() {
+        runtime.useMetal = framePresenter.isMetalReady
         // Do not auto-load a cached theme during cold app launch; wait until user opens the Simulator tab
         // so a faulty or unsupported .nct can never block opening the app.
         loadLibraryIndex()
@@ -1446,7 +1456,7 @@ final class NCTSimulatorViewModel: ObservableObject {
 
         var stats = NCTSimFrameStats()
         var cInput = snap.input
-        let useMetal = framePresenter.isMetalReady
+        let useMetal = holder.useMetal
         let rendered = Self.renderSlot(
             ctx: ctx,
             holder: holder,

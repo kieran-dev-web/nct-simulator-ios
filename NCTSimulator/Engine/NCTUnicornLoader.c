@@ -35,6 +35,14 @@ void nct_sim_probe_jit_status(NCTSimJITStatus *out_status) {
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT,
             -1, 0
         );
+        if (probe == MAP_FAILED) {
+            probe = mmap(
+                NULL, 16384u,
+                PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1, 0
+            );
+        }
         if (probe != MAP_FAILED) {
             out_status->map_jit_ok = true;
             munmap(probe, 16384u);
