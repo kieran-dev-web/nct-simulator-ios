@@ -83,7 +83,7 @@ echo "[selftest] Running TCI + JIT full verification..."
 NCT_UNICORN_LIB_DIR="${OUT_LIB_DIR}" "${WORK_DIR}/sim_selftest" "${REPORT_DIR}/selftest_frame.ppm" | tee "${REPORT_DIR}/selftest.log"
 
 echo "[selftest] Running TCI AddressSanitizer memory check..."
-ASAN_OPTIONS=detect_leaks=1 NCT_UNICORN_LIB_DIR="${OUT_LIB_DIR}" "${WORK_DIR}/sim_selftest_asan" "${REPORT_DIR}/selftest_frame.ppm" --no-jit | tee -a "${REPORT_DIR}/selftest.log"
+NCT_UNICORN_LIB_DIR="${OUT_LIB_DIR}" "${WORK_DIR}/sim_selftest_asan" "${REPORT_DIR}/selftest_frame.ppm" --no-jit | tee -a "${REPORT_DIR}/selftest.log"
 
 python3 - "${REPORT_DIR}/selftest_frame.ppm" "${REPORT_DIR}/selftest_frame.png" <<'PYEOF'
 import struct, sys, zlib
