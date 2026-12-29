@@ -202,9 +202,7 @@ struct StandaloneSimulatorView: View {
                         quickSwitchBar
                     }
 
-                    if sim.isLoaded || sim.packageReport != nil || selectedPanel == .engine {
-                        CockpitControlDeckCard(sim: sim, selectedPanel: $selectedPanel)
-                    }
+                    CockpitControlDeckCard(sim: sim, selectedPanel: $selectedPanel)
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 2)

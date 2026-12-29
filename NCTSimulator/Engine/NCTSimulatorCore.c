@@ -38,6 +38,7 @@
 
 #define MAX_WORKERS 4
 #define WORKER_TCG_BUF_SIZE (4u * 1024u * 1024u) /* 4 MiB per worker (4 workers = 16 MiB total) */
+#define WORKER_JIT_TCG_BUF_SIZE (8u * 1024u * 1024u) /* 8 MiB for single-worker ARM64 JIT */
 #define OPEN_INSN_LIMIT   120000000u
 #define UPDATE_INSN_LIMIT  60000000u
 #define DRAW_INSN_LIMIT     8000000u
@@ -1749,7 +1750,8 @@ static bool init_worker(NCTSimContext *ctx, int idx, char *err, size_t err_cap) 
         return false;
     }
 
-    ctx->uc_api.ctl(w->uc, UC_CTL_WRITE(UC_CTL_TCG_BUFFER_SIZE, 1), (uint32_t)WORKER_TCG_BUF_SIZE);
+    uint32_t tcg_buf_size = ctx->uc_api.is_jit ? WORKER_JIT_TCG_BUF_SIZE : WORKER_TCG_BUF_SIZE;
+    ctx->uc_api.ctl(w->uc, UC_CTL_WRITE(UC_CTL_TCG_BUFFER_SIZE, 1), tcg_buf_size);
     ctx->uc_api.ctl(w->uc, UC_CTL_WRITE(UC_CTL_CPU_MODEL, 1), (int)UC_CPU_ARM_CORTEX_A7);
 
     /* Enable VFPv4 & NEON coprocessors (CP10 + CP11 full access + FPEXC.EN) */
@@ -1935,7 +1937,7 @@ static void build_stub_page(NCTSimContext *ctx) {
     snprintf(ctx->model_mem->unit_kmh, sizeof(ctx->model_mem->unit_kmh), "km/h");
     snprintf(ctx->model_mem->unit_mph, sizeof(ctx->model_mem->unit_mph), "mph");
     snprintf(ctx->model_mem->about_text, sizeof(ctx->model_mem->about_text),
-             "NineCockpit iOS 离线主题模拟器\n基于 ARMv7-A TCI 无 JIT 引擎\n支持 API 12–14 主题实时交互预览");
+             "NCT模拟器 v1.1.1\nARM64 JIT + 零 JIT (TCI) 双引擎\n支持 API 12–14 主题实时交互预览");
 
     /* Wire up ncg_g_model_t block pointers & sizes */
     ncg_g_model_t *m = &ctx->model_mem->model;
@@ -2443,6 +2445,12 @@ NCTSimContext *nct_sim_create_ex(
         }
     }
 
+    int requested_workers = ctx->worker_count;
+    if (ctx->uc_api.is_jit) {
+        /* XNU enforces single_jit per process: keep 1 JIT worker to avoid second MAP_JIT EINVAL crash */
+        ctx->worker_count = 1;
+    }
+
     bool workers_ok = true;
     for (int i = 0; i < ctx->worker_count; i++) {
         if (!init_worker(ctx, i, error_buf, error_buf_size)) {
@@ -2464,6 +2472,7 @@ NCTSimContext *nct_sim_create_ex(
                 ctx->workers[i].stack_mem = NULL;
             }
             nct_unicorn_unload_backend(&ctx->uc_api);
+            ctx->worker_count = requested_workers;
             if (!nct_unicorn_load_backend(false, &ctx->uc_api, error_buf, error_buf_size)) {
                 nct_sim_destroy(ctx);
                 return NULL;
@@ -3239,6 +3248,7 @@ bool nct_sim_render_frame_ex(
                         ctx->frame_index > 1 &&
                         (ctx->frame_index & 1u) == 1u &&
                         !ctx->settings_dirty &&
+                        ctx->page_anim_t >= 1.0f &&
                         input_unchanged);
 
     uint32_t frame_addr = GUEST_MODEL_BASE + (uint32_t)offsetof(GuestModelArena, frame);

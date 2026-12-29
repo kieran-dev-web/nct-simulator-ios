@@ -806,7 +806,7 @@ struct CockpitControlDeckCard: View {
                 sim.requestImmediateRender()
             }
             .onChange(of: value.wrappedValue) { _ in
-                sim.syncInputToRuntime()
+                sim.requestImmediateRender()
             }
             .tint(CockpitTheme.accent)
         }
@@ -983,6 +983,7 @@ struct FullscreenHUDPill: View {
 
 final class CockpitMetalHostView: UIView {
     private let usesMetal: Bool
+    private weak var presenter: CockpitFramePresenter?
     private let fallbackLayer = CALayer()
 
     override class var layerClass: AnyClass {
@@ -991,6 +992,7 @@ final class CockpitMetalHostView: UIView {
 
     init(presenter: CockpitFramePresenter) {
         self.usesMetal = presenter.isMetalReady
+        self.presenter = presenter
         super.init(frame: .zero)
         backgroundColor = .black
         isOpaque = true
@@ -1009,10 +1011,21 @@ final class CockpitMetalHostView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil, usesMetal, let ml = layer as? CAMetalLayer {
+            presenter?.attachMetal(ml)
+            presenter?.presentCachedTexture(to: ml)
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         if usesMetal, let ml = layer as? CAMetalLayer {
             ml.drawableSize = CGSize(width: Int(NCT_SIM_W), height: Int(NCT_SIM_H))
+            if window != nil && bounds.width >= 2 && bounds.height >= 2 {
+                presenter?.presentCachedTexture(to: ml)
+            }
         } else {
             CATransaction.begin()
             CATransaction.setDisableActions(true)

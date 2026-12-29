@@ -430,6 +430,7 @@ final class CockpitFramePresenter {
 
     private(set) var latestBufferPtr: UnsafeRawPointer? = nil
     private var latestCGImage: CGImage? = nil
+    private var hasUploadedTexture: Bool = false
 
     init() {
         let dev = MTLCreateSystemDefaultDevice()
@@ -469,9 +470,25 @@ final class CockpitFramePresenter {
         if !metalLayers.contains(layer) {
             metalLayers.add(layer)
         }
-        if let ptr = latestBufferPtr {
-            presentMetalFrame(ptr: ptr, bytesPerRow: Int(NCT_SIM_W) * 4)
+        presentCachedTexture(to: layer)
+    }
+
+    func presentCachedTexture(to layer: CAMetalLayer) {
+        guard isMetalReady, hasUploadedTexture else { return }
+        guard isMetalLayerVisible(layer) else { return }
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        blitStagingTexture(to: layer)
+    }
+
+    private func isMetalLayerVisible(_ layer: CAMetalLayer) -> Bool {
+        guard layer.superlayer != nil, layer.bounds.width >= 2, layer.bounds.height >= 2 else {
+            return false
         }
+        if let hostView = layer.delegate as? UIView {
+            return hostView.window != nil && !hostView.isHidden
+        }
+        return true
     }
 
     func attach(_ layer: CALayer) {
@@ -496,7 +513,7 @@ final class CockpitFramePresenter {
         latestBufferPtr = bufferPtr
         latestCGImage = cgImageFallback
 
-        if isMetalReady && !metalLayers.allObjects.isEmpty {
+        if isMetalReady {
             presentMetalFrame(ptr: bufferPtr, bytesPerRow: bytesPerRow)
         }
 
@@ -511,52 +528,48 @@ final class CockpitFramePresenter {
     }
 
     private func presentMetalFrame(ptr: UnsafeRawPointer, bytesPerRow: Int) {
-        guard let queue = commandQueue, let tex = stagingTexture else { return }
-        let activeTargets = metalLayers.allObjects.filter { layer in
-            guard layer.superlayer != nil, layer.bounds.width >= 2, layer.bounds.height >= 2 else {
-                return false
-            }
-            if let hostView = layer.delegate as? UIView {
-                return hostView.window != nil && !hostView.isHidden
-            }
-            return true
-        }
-        guard !activeTargets.isEmpty else { return }
-
+        guard let tex = stagingTexture else { return }
         renderLock.lock()
         defer { renderLock.unlock() }
 
         let region = MTLRegionMake2D(0, 0, Int(NCT_SIM_W), Int(NCT_SIM_H))
         tex.replace(region: region, mipmapLevel: 0, withBytes: ptr, bytesPerRow: bytesPerRow)
+        hasUploadedTexture = true
 
-        for layer in activeTargets {
-            guard let drawable = layer.nextDrawable(),
-                  let cmd = queue.makeCommandBuffer(),
-                  let blit = cmd.makeBlitCommandEncoder() else {
-                continue
-            }
-            let w = min(tex.width, drawable.texture.width)
-            let h = min(tex.height, drawable.texture.height)
-            blit.copy(
-                from: tex,
-                sourceSlice: 0,
-                sourceLevel: 0,
-                sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                sourceSize: MTLSize(width: w, height: h, depth: 1),
-                to: drawable.texture,
-                destinationSlice: 0,
-                destinationLevel: 0,
-                destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
-            )
-            blit.endEncoding()
-            cmd.present(drawable)
-            cmd.commit()
+        for layer in metalLayers.allObjects where isMetalLayerVisible(layer) {
+            blitStagingTexture(to: layer)
         }
+    }
+
+    private func blitStagingTexture(to layer: CAMetalLayer) {
+        guard let queue = commandQueue, let tex = stagingTexture else { return }
+        guard let drawable = layer.nextDrawable(),
+              let cmd = queue.makeCommandBuffer(),
+              let blit = cmd.makeBlitCommandEncoder() else {
+            return
+        }
+        let w = min(tex.width, drawable.texture.width)
+        let h = min(tex.height, drawable.texture.height)
+        blit.copy(
+            from: tex,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: w, height: h, depth: 1),
+            to: drawable.texture,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+        )
+        blit.endEncoding()
+        cmd.present(drawable)
+        cmd.commit()
     }
 
     func clear() {
         latestBufferPtr = nil
         latestCGImage = nil
+        hasUploadedTexture = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for layer in caLayers.allObjects {
@@ -1437,6 +1450,14 @@ final class NCTSimulatorViewModel: ObservableObject {
             snap.input.power_w = pwr
             snap.input.parked = false
             snap.input.ride_state = 2
+            if snap.input.gear_mark == CChar(UnicodeScalar("P").value) || snap.input.gear_mark == CChar(UnicodeScalar("H").value) {
+                snap.input.gear_slot = 8
+                snap.input.gear_mark = 0
+                snap.input.gear_kind = 6
+                Self.writeCString("SPORT", into: &snap.input.gear_name)
+                snap.input.lights &= ~(UInt32(1) << 6)
+                snap.input.lights |= (UInt32(1) << 5)
+            }
             snap.input.nitro_on = (spd > 66)
             snap.input.full_level = pwr > 3200 ? 2 : (pwr > 2600 ? 1 : 0)
             snap.input.nav_step_m = Int32(max(20, 480 - (phase * 32).truncatingRemainder(dividingBy: 460)))

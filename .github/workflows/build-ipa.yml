@@ -18,6 +18,51 @@ on:
           - macos-15-intel
 
 jobs:
+  selftest:
+    runs-on: ${{ github.event.inputs.runner || 'macos-26-intel' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Best Available Xcode
+        run: |
+          BEST_XCODE=$(python3 - <<'PYEOF'
+          import glob, os, re
+          apps = glob.glob("/Applications/Xcode*.app")
+          def ver_key(p):
+              b = os.path.basename(p)
+              nums = [int(x) for x in re.findall(r"\d+", b)]
+              return tuple(nums) if nums else (0,)
+          apps.sort(key=ver_key, reverse=True)
+          print(apps[0] if apps else "")
+          PYEOF
+          )
+          if [[ -n "$BEST_XCODE" && -d "$BEST_XCODE/Contents/Developer" ]]; then
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Restore Cached Host Unicorn Libs
+        uses: actions/cache@v4
+        with:
+          path: .build-unicorn-host/libs
+          key: unicorn-host-e3f075a6-v1-${{ hashFiles('scripts/run-macos-selftest.sh') }}
+          save-always: true
+
+      - name: Run Engine End-to-End Selftest (TCI + JIT + UBSan + ASan)
+        run: |
+          chmod +x scripts/run-macos-selftest.sh
+          scripts/run-macos-selftest.sh
+
+      - name: Upload Selftest Report & Screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NCTSimulator-Selftest-Report
+          path: selftest-out
+          retention-days: 14
+
   build-ipa:
     runs-on: ${{ github.event.inputs.runner || 'macos-26-intel' }}
 
@@ -95,7 +140,7 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM=""
 
-      - name: Package Ad-hoc Signed NCTSimulator v1.1.0 .ipa (Dual TCI + JIT)
+      - name: Package Ad-hoc Signed NCTSimulator v1.1.1 .ipa (Dual TCI + JIT)
         run: |
           rm -rf sim_pkg
           mkdir -p sim_pkg/Payload
@@ -123,12 +168,12 @@ jobs:
           codesign --force --sign - --timestamp=none --entitlements NCTSimulator/NCTSimulator.entitlements "${APP_DIR}"
           codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
 
-          (cd sim_pkg && zip -r -9 ../NCTSimulator-1.1.0-unsigned.ipa Payload)
-          ls -lh NCTSimulator-1.1.0-unsigned.ipa
+          (cd sim_pkg && zip -r -9 ../NCTSimulator-1.1.1-unsigned.ipa Payload)
+          ls -lh NCTSimulator-1.1.1-unsigned.ipa
 
       - name: Upload NCTSimulator IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: NCTSimulator-iOS-IPA
-          path: NCTSimulator-1.1.0-unsigned.ipa
+          path: NCTSimulator-1.1.1-unsigned.ipa
           retention-days: 30
