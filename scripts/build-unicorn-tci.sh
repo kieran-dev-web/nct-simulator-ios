@@ -379,7 +379,7 @@ new_cm = """    set(UNICORN_EXECUTION_MODE "")
         set(UNICORN_EXECUTION_MODE "--disable-interpreter")
     endif()
     set(UNICORN_QEMU_CPU "")
-    if(UNICORN_TARGET_ARCH STREQUAL "aarch64")
+    if(CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
         set(UNICORN_QEMU_CPU "--cpu=aarch64")
     endif()
     execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/configure
