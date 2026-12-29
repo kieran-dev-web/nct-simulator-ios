@@ -416,21 +416,29 @@ final class CockpitHUDStats: ObservableObject {
     @Published var usingJIT: Bool = false
 }
 
-/// Direct Metal / CALayer frame presenter (NOT ObservableObject!) so 60 FPS updates bypass SwiftUI view diffing.
-@MainActor
-final class CockpitFramePresenter {
-    private let metalLayers = NSHashTable<CAMetalLayer>.weakObjects()
-    private let caLayers = NSHashTable<CALayer>.weakObjects()
-    private let renderLock = NSLock()
+/// Thread-safe Metal / CALayer frame presenter (NOT ObservableObject, NOT @MainActor)
+/// so 60 FPS GPU uploads & blits execute completely off the Main Thread with non-blocking backpressure.
+final class CockpitFramePresenter: @unchecked Sendable {
+    private final class WeakLayerBox<T: AnyObject> {
+        weak var value: T?
+        init(_ value: T) { self.value = value }
+    }
+
+    private let metalQueue = DispatchQueue(label: "com.ninecockpit.nctsimulator.metal", qos: .utility)
+    private let inflightSem = DispatchSemaphore(value: 2)
+    private let layerLock = NSLock()
+    private let gpuLock = NSLock()
+
+    private var metalLayers: [WeakLayerBox<CAMetalLayer>] = []
+    private var caLayers: [WeakLayerBox<CALayer>] = []
 
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
     private let stagingTexture: MTLTexture?
-    nonisolated let isMetalReady: Bool
+    let isMetalReady: Bool
 
-    private(set) var latestBufferPtr: UnsafeRawPointer? = nil
-    private var latestCGImage: CGImage? = nil
     private var hasUploadedTexture: Bool = false
+    private var latestCGImage: CGImage? = nil
 
     init() {
         let dev = MTLCreateSystemDefaultDevice()
@@ -455,7 +463,7 @@ final class CockpitFramePresenter {
         self.isMetalReady = (dev != nil && queue != nil && tex != nil)
     }
 
-    func attachMetal(_ layer: CAMetalLayer) {
+    func registerMetalLayer(_ layer: CAMetalLayer) {
         if let device {
             layer.device = device
         }
@@ -467,28 +475,34 @@ final class CockpitFramePresenter {
         layer.isOpaque = true
         layer.contentsGravity = .resizeAspect
         layer.drawableSize = CGSize(width: Int(NCT_SIM_W), height: Int(NCT_SIM_H))
-        if !metalLayers.contains(layer) {
-            metalLayers.add(layer)
+
+        layerLock.lock()
+        metalLayers.removeAll { $0.value == nil }
+        if !metalLayers.contains(where: { $0.value === layer }) {
+            metalLayers.append(WeakLayerBox(layer))
         }
-        presentCachedTexture(to: layer)
+        layerLock.unlock()
+
+        presentCachedTextureAsync(to: layer)
     }
 
-    func presentCachedTexture(to layer: CAMetalLayer) {
-        guard isMetalReady, hasUploadedTexture else { return }
-        guard isMetalLayerVisible(layer) else { return }
-        renderLock.lock()
-        defer { renderLock.unlock() }
-        blitStagingTexture(to: layer)
+    func unregisterMetalLayer(_ layer: CAMetalLayer) {
+        layerLock.lock()
+        metalLayers.removeAll { $0.value == nil || $0.value === layer }
+        layerLock.unlock()
     }
 
-    private func isMetalLayerVisible(_ layer: CAMetalLayer) -> Bool {
-        guard layer.superlayer != nil, layer.bounds.width >= 2, layer.bounds.height >= 2 else {
-            return false
+    func presentCachedTextureAsync(to layer: CAMetalLayer) {
+        guard isMetalReady else { return }
+        metalQueue.async { [weak self, weak layer] in
+            guard let self, let layer else { return }
+            self.gpuLock.lock()
+            let ready = self.hasUploadedTexture
+            if ready {
+                self.blitStagingTexture(to: layer)
+            }
+            self.gpuLock.unlock()
         }
-        if let hostView = layer.delegate as? UIView {
-            return hostView.window != nil && !hostView.isHidden
-        }
-        return true
     }
 
     func attach(_ layer: CALayer) {
@@ -498,54 +512,72 @@ final class CockpitFramePresenter {
         layer.isOpaque = true
         layer.drawsAsynchronously = false
         layer.shouldRasterize = false
-        if !caLayers.contains(layer) {
-            caLayers.add(layer)
+
+        layerLock.lock()
+        caLayers.removeAll { $0.value == nil }
+        if !caLayers.contains(where: { $0.value === layer }) {
+            caLayers.append(WeakLayerBox(layer))
         }
-        if let latestCGImage {
+        let img = latestCGImage
+        layerLock.unlock()
+
+        if let img {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            layer.contents = latestCGImage
+            layer.contents = img
             CATransaction.commit()
         }
     }
 
-    func presentFrame(bufferPtr: UnsafeRawPointer, bytesPerRow: Int, cgImageFallback: CGImage?) {
-        latestBufferPtr = bufferPtr
-        latestCGImage = cgImageFallback
+    func presentFromBackground(bufferPtr: UnsafeRawPointer, bytesPerRow: Int, cgImageFallback: CGImage?) {
+        if isMetalReady, let tex = stagingTexture {
+            gpuLock.lock()
+            let region = MTLRegionMake2D(0, 0, Int(NCT_SIM_W), Int(NCT_SIM_H))
+            tex.replace(region: region, mipmapLevel: 0, withBytes: bufferPtr, bytesPerRow: bytesPerRow)
+            hasUploadedTexture = true
 
-        if isMetalReady {
-            presentMetalFrame(ptr: bufferPtr, bytesPerRow: bytesPerRow)
-        }
+            layerLock.lock()
+            metalLayers.removeAll { $0.value == nil }
+            let targets = metalLayers.compactMap { $0.value }
+            layerLock.unlock()
 
-        if let cgImageFallback, !caLayers.allObjects.isEmpty {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            for layer in caLayers.allObjects {
-                layer.contents = cgImageFallback
+            for layer in targets {
+                blitStagingTexture(to: layer)
             }
-            CATransaction.commit()
+            gpuLock.unlock()
         }
-    }
 
-    private func presentMetalFrame(ptr: UnsafeRawPointer, bytesPerRow: Int) {
-        guard let tex = stagingTexture else { return }
-        renderLock.lock()
-        defer { renderLock.unlock() }
+        if let cgImageFallback {
+            layerLock.lock()
+            latestCGImage = cgImageFallback
+            caLayers.removeAll { $0.value == nil }
+            let fallbackTargets = caLayers.compactMap { $0.value }
+            layerLock.unlock()
 
-        let region = MTLRegionMake2D(0, 0, Int(NCT_SIM_W), Int(NCT_SIM_H))
-        tex.replace(region: region, mipmapLevel: 0, withBytes: ptr, bytesPerRow: bytesPerRow)
-        hasUploadedTexture = true
-
-        for layer in metalLayers.allObjects where isMetalLayerVisible(layer) {
-            blitStagingTexture(to: layer)
+            if !fallbackTargets.isEmpty {
+                DispatchQueue.main.async {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    for layer in fallbackTargets {
+                        layer.contents = cgImageFallback
+                    }
+                    CATransaction.commit()
+                }
+            }
         }
     }
 
     private func blitStagingTexture(to layer: CAMetalLayer) {
         guard let queue = commandQueue, let tex = stagingTexture else { return }
+        guard layer.superlayer != nil, layer.bounds.width >= 2, layer.bounds.height >= 2 else {
+            return
+        }
+        // Non-blocking backpressure: if 2 GPU frames are already in flight, drop this blit instead of stalling UIKit!
+        guard inflightSem.wait(timeout: .now()) == .success else { return }
         guard let drawable = layer.nextDrawable(),
               let cmd = queue.makeCommandBuffer(),
               let blit = cmd.makeBlitCommandEncoder() else {
+            inflightSem.signal()
             return
         }
         let w = min(tex.width, drawable.texture.width)
@@ -562,20 +594,81 @@ final class CockpitFramePresenter {
             destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
         )
         blit.endEncoding()
+        cmd.addCompletedHandler { [weak self] _ in
+            self?.inflightSem.signal()
+        }
         cmd.present(drawable)
         cmd.commit()
     }
 
-    func clear() {
-        latestBufferPtr = nil
-        latestCGImage = nil
-        hasUploadedTexture = false
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for layer in caLayers.allObjects {
-            layer.contents = nil
+    func exportBGRAImage() -> UIImage? {
+        let w = Int(NCT_SIM_W)
+        let h = Int(NCT_SIM_H)
+        let rowBytes = w * 4
+        let total = rowBytes * h
+
+        if isMetalReady, let tex = stagingTexture {
+            gpuLock.lock()
+            let ready = hasUploadedTexture
+            var data = Data(count: total)
+            if ready {
+                data.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress {
+                        tex.getBytes(base, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                    }
+                }
+            }
+            gpuLock.unlock()
+
+            if ready {
+                let colorSpace = CGColorSpaceCreateDeviceRGB()
+                let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+                if let provider = CGDataProvider(data: data as CFData),
+                   let cgImg = CGImage(
+                       width: w,
+                       height: h,
+                       bitsPerComponent: 8,
+                       bitsPerPixel: 32,
+                       bytesPerRow: rowBytes,
+                       space: colorSpace,
+                       bitmapInfo: bitmapInfo,
+                       provider: provider,
+                       decode: nil,
+                       shouldInterpolate: true,
+                       intent: .defaultIntent
+                   ) {
+                    return UIImage(cgImage: cgImg)
+                }
+            }
         }
-        CATransaction.commit()
+
+        layerLock.lock()
+        let fallback = latestCGImage
+        layerLock.unlock()
+        return fallback.map { UIImage(cgImage: $0) }
+    }
+
+    func clear() {
+        gpuLock.lock()
+        hasUploadedTexture = false
+        gpuLock.unlock()
+
+        layerLock.lock()
+        latestCGImage = nil
+        caLayers.removeAll { $0.value == nil }
+        let targets = caLayers.compactMap { $0.value }
+        layerLock.unlock()
+
+        if !targets.isEmpty {
+            DispatchQueue.main.async {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                for layer in targets {
+                    layer.contents = nil
+                }
+                CATransaction.commit()
+            }
+        }
     }
 }
 
@@ -589,12 +682,11 @@ private struct SimInputSnapshot {
 
 /// Non-isolated owner for the native C `NCTSimContext` so `deinit` is strictly Swift-concurrency safe.
 private final class SimRuntimeHolder {
-    let queue = DispatchQueue(label: "com.ninecockpit.nctsimulator", qos: .userInitiated)
+    let queue = DispatchQueue(label: "com.ninecockpit.nctsimulator", qos: .utility)
     var ctx: OpaquePointer? = nil
     var bridge: SimCallbackBridge? = nil
     let frameByteCount = Int(NCT_SIM_W * NCT_SIM_H * 4)
-    let ringBuffers: [UnsafeMutableRawPointer]
-    var ringIndex: Int = 0
+    let frameBuffer: UnsafeMutableRawPointer
     var useMetal: Bool = false
 
     let stateLock = NSLock()
@@ -606,12 +698,19 @@ private final class SimRuntimeHolder {
     var demoPhase: Double = 0
     var lastDemoTick: CFTimeInterval = CACurrentMediaTime()
 
+    // Background HUD / page-sync tracking so main thread is woken only at ~2 Hz or on discrete page/focus change
+    var bgHasEmittedFrame: Bool = false
+    var bgLastHudSyncTick: CFTimeInterval = 0
+    var bgFramesSinceHudSync: Int = 0
+    var bgSmoothedFps: Double = 0
+    var bgLastPageId: UInt8 = 255
+    var bgLastInFocus: Bool = false
+    var bgLastActiveTab: Int = -1
+
     init() {
-        self.ringBuffers = (0..<4).map { _ in
-            let ptr = UnsafeMutableRawPointer.allocate(byteCount: Int(NCT_SIM_W * NCT_SIM_H * 4), alignment: 64)
-            memset(ptr, 0, Int(NCT_SIM_W * NCT_SIM_H * 4))
-            return ptr
-        }
+        let ptr = UnsafeMutableRawPointer.allocate(byteCount: Int(NCT_SIM_W * NCT_SIM_H * 4), alignment: 64)
+        memset(ptr, 0, Int(NCT_SIM_W * NCT_SIM_H * 4))
+        self.frameBuffer = ptr
     }
 
     deinit {
@@ -620,29 +719,117 @@ private final class SimRuntimeHolder {
         let old = ctx
         ctx = nil
         bridge = nil
-        let bufs = ringBuffers
+        let buf = frameBuffer
         queue.async {
             if let old {
                 nct_sim_destroy(old)
             }
-            for p in bufs {
-                p.deallocate()
-            }
+            buf.deallocate()
         }
+    }
+}
+
+/// Isolated high-frequency vehicle/light/scene controls so dragging sliders never re-renders the pinned stage or handlebar.
+@MainActor
+final class CockpitControls: ObservableObject {
+    @Published var activePreset: SimRidePreset? = nil
+    @Published var speedKmh: Double = 28
+    @Published var powerW: Double = 1850
+    @Published var batteryPct: Double = 85
+    @Published var gear: SimGearPreset = .sport
+    @Published var charging: Bool = false
+    @Published var batteryFull: Bool = false
+    @Published var nitroOn: Bool = false
+    @Published var nitroLevel: Double = 0.72
+    @Published var fullPowerLevel: Int = 0
+    @Published var mphUnit: Bool = false
+    @Published var warnKmh: Double = 55
+
+    @Published var turnLeft: Bool = false
+    @Published var turnRight: Bool = false
+    @Published var hazardLights: Bool = false
+    @Published var lowBeam: Bool = true
+    @Published var highBeam: Bool = false
+    @Published var brakeOn: Bool = false
+    @Published var cruiseOn: Bool = false
+    @Published var sideStand: Bool = false
+    @Published var absFault: Bool = false
+    @Published var tcsOff: Bool = false
+    @Published var btConnected: Bool = true
+
+    @Published var weather: SimWeatherPreset = .clear
+    @Published var isNight: Bool = true
+    @Published var tempC: Double = 24
+    @Published var mediaPlaying: Bool = true
+    @Published var mediaCard: Bool = false
+    @Published var mediaTitle: String = "极光夜行 · Aurora Drive"
+    @Published var mediaArtist: String = "NineCockpit Studio"
+    @Published var mediaLyric: String = "穿越霓虹与星海，极速向前"
+    @Published var navOn: Bool = true
+    @Published var navTurn: SimNavTurnPreset = .right
+    @Published var navStepM: Double = 350
+    @Published var navRoad: String = "深南大道辅路"
+    @Published var incomingCall: Bool = false
+    @Published var alertActive: Bool = false
+    @Published var alertText: String = "电池温度偏高，请降低输出"
+    @Published var minimalMode: Bool = false
+
+    func resetDefaults() {
+        activePreset = nil
+        speedKmh = 28
+        powerW = 1850
+        batteryPct = 85
+        gear = .sport
+        charging = false
+        batteryFull = false
+        nitroOn = false
+        nitroLevel = 0.72
+        fullPowerLevel = 0
+        mphUnit = false
+        warnKmh = 55
+        turnLeft = false
+        turnRight = false
+        hazardLights = false
+        lowBeam = true
+        highBeam = false
+        brakeOn = false
+        cruiseOn = false
+        sideStand = false
+        absFault = false
+        tcsOff = false
+        btConnected = true
+        weather = .clear
+        isNight = true
+        tempC = 24
+        mediaPlaying = true
+        mediaCard = false
+        navOn = true
+        navTurn = .right
+        navStepM = 350
+        incomingCall = false
+        alertActive = false
+        minimalMode = false
     }
 }
 
 @MainActor
 final class NCTSimulatorViewModel: ObservableObject {
-    // Direct CALayer presenter & isolated leaf HUD stats (zero SwiftUI body invalidation per frame)
+    // Direct CALayer presenter, isolated leaf HUD stats, and isolated controls
     let framePresenter = CockpitFramePresenter()
     let hudStats = CockpitHUDStats()
+    let controls = CockpitControls()
     @Published var hasFrame: Bool = false
     @Published var isLoaded: Bool = false
     @Published var isLoading: Bool = false
     @Published var isRunning: Bool = true
     @Published var demoRideEnabled: Bool = false {
         didSet { syncInputToRuntime() }
+    }
+    @Published var keepScreenAwake: Bool = (UserDefaults.standard.object(forKey: "nc_sim_keep_awake") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(keepScreenAwake, forKey: "nc_sim_keep_awake")
+            updateIdleTimer()
+        }
     }
     @Published var loadedFileName: String = ""
     @Published var themeDisplayName: String = ""
@@ -679,49 +866,12 @@ final class NCTSimulatorViewModel: ObservableObject {
     @Published var toastText: String? = nil
     @Published var logs: [String] = []
 
-    // Live vehicle telemetry controls
-    @Published var speedKmh: Double = 28
-    @Published var powerW: Double = 1850
-    @Published var batteryPct: Double = 85
-    @Published var gear: SimGearPreset = .sport
-    @Published var charging: Bool = false
-    @Published var batteryFull: Bool = false
-    @Published var nitroOn: Bool = false
-    @Published var nitroLevel: Double = 0.72
-    @Published var fullPowerLevel: Int = 0
-    @Published var mphUnit: Bool = false
-    @Published var warnKmh: Double = 55
-
-    // Lights & indicators
-    @Published var turnLeft: Bool = false
-    @Published var turnRight: Bool = false
-    @Published var hazardLights: Bool = false
-    @Published var lowBeam: Bool = true
-    @Published var highBeam: Bool = false
-    @Published var brakeOn: Bool = false
-    @Published var cruiseOn: Bool = false
-    @Published var sideStand: Bool = false
-    @Published var absFault: Bool = false
-    @Published var tcsOff: Bool = false
-    @Published var btConnected: Bool = true
-
-    // Environment & scenarios
-    @Published var weather: SimWeatherPreset = .clear
-    @Published var isNight: Bool = true
-    @Published var tempC: Double = 24
-    @Published var mediaPlaying: Bool = true
-    @Published var mediaCard: Bool = false
-    @Published var mediaTitle: String = "极光夜行 · Aurora Drive"
-    @Published var mediaArtist: String = "NineCockpit Studio"
-    @Published var mediaLyric: String = "穿越霓虹与星海，极速向前"
-    @Published var navOn: Bool = true
-    @Published var navTurn: SimNavTurnPreset = .right
-    @Published var navStepM: Double = 350
-    @Published var navRoad: String = "深南大道辅路"
-    @Published var incomingCall: Bool = false
-    @Published var alertActive: Bool = false
-    @Published var alertText: String = "电池温度偏高，请降低输出"
-    @Published var minimalMode: Bool = false
+    // Cached calendar minute for buildCInput()
+    private var cachedCalMinuteEpoch: Int64 = -1
+    private var cachedYear: Int16 = 2026
+    private var cachedMonth: UInt8 = 12
+    private var cachedDay: UInt8 = 29
+    private var cachedClockMin: Int16 = 660
 
     // Internal native simulator state (accessed strictly on runtime.queue)
     private let runtime = SimRuntimeHolder()
@@ -779,6 +929,18 @@ final class NCTSimulatorViewModel: ObservableObject {
         jitAvailable = st.jit_available
     }
 
+    func handleAppDidBecomeActive() {
+        refreshJITStatus()
+        if engineMode == .auto && jitAvailable && !isUsingJIT && isLoaded {
+            showToast("⚡ 已检测到 JIT，自动切换至原画 JIT")
+            hotReloadCurrentTheme()
+        }
+    }
+
+    func updateIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = keepScreenAwake && isLoaded && isRunning
+    }
+
     func setEngineMode(_ mode: SimEngineMode) {
         engineMode = mode
         UserDefaults.standard.set(mode.rawValue, forKey: "nc_sim_engine_mode")
@@ -792,57 +954,85 @@ final class NCTSimulatorViewModel: ObservableObject {
         }
     }
 
+    func exitDemoModeForManualControl() {
+        if demoRideEnabled {
+            demoRideEnabled = false
+            showToast("已切换为手动控制")
+        }
+    }
+
+    func resetControlsToDefault() {
+        exitDemoModeForManualControl()
+        controls.resetDefaults()
+        requestImmediateRender()
+        showToast("已重置车况参数")
+    }
+
+    func clearLogs() {
+        logs.removeAll()
+    }
+
+    func resetSettingsToDefault() {
+        for s in settings {
+            updateSetting(index: s.index, value: s.defVal)
+        }
+        showToast("已恢复主题默认设置")
+    }
+
     func applyRidePreset(_ preset: SimRidePreset) {
+        exitDemoModeForManualControl()
+        controls.activePreset = preset
         switch preset {
         case .cruise:
-            gear = .drive
-            charging = false
-            batteryFull = false
-            nitroOn = false
-            brakeOn = false
-            cruiseOn = true
-            lowBeam = true
-            highBeam = false
-            speedKmh = 36
-            powerW = 1450
+            controls.gear = .drive
+            controls.charging = false
+            controls.batteryFull = false
+            controls.nitroOn = false
+            controls.brakeOn = false
+            controls.cruiseOn = true
+            controls.lowBeam = true
+            controls.highBeam = false
+            controls.speedKmh = 36
+            controls.powerW = 1450
         case .nitro:
-            gear = .sport
-            charging = false
-            batteryFull = false
-            nitroOn = true
-            nitroLevel = 0.92
-            brakeOn = false
-            cruiseOn = false
-            lowBeam = true
-            highBeam = true
-            speedKmh = 88
-            powerW = 3950
-            fullPowerLevel = 2
+            controls.gear = .sport
+            controls.charging = false
+            controls.batteryFull = false
+            controls.nitroOn = true
+            controls.nitroLevel = 0.92
+            controls.brakeOn = false
+            controls.cruiseOn = false
+            controls.lowBeam = true
+            controls.highBeam = true
+            controls.speedKmh = 88
+            controls.powerW = 3950
+            controls.fullPowerLevel = 2
         case .regen:
-            gear = .sport
-            charging = false
-            batteryFull = false
-            nitroOn = false
-            brakeOn = true
-            cruiseOn = false
-            speedKmh = 44
-            powerW = -1150
-            fullPowerLevel = 0
+            controls.gear = .sport
+            controls.charging = false
+            controls.batteryFull = false
+            controls.nitroOn = false
+            controls.brakeOn = true
+            controls.cruiseOn = false
+            controls.speedKmh = 44
+            controls.powerW = -1150
+            controls.fullPowerLevel = 0
         case .charge:
-            gear = .park
-            charging = true
-            batteryFull = false
-            nitroOn = false
-            brakeOn = false
-            cruiseOn = false
-            speedKmh = 0
-            powerW = -650
-            fullPowerLevel = 0
+            controls.gear = .park
+            controls.charging = true
+            controls.batteryFull = false
+            controls.nitroOn = false
+            controls.brakeOn = false
+            controls.cruiseOn = false
+            controls.speedKmh = 0
+            controls.powerW = -650
+            controls.fullPowerLevel = 0
         }
         requestImmediateRender()
         if !isRunning {
             setRunning(true)
         }
+        showToast("已切换：\(preset.title)")
     }
 
 #if DEBUG
@@ -1099,17 +1289,18 @@ final class NCTSimulatorViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch what {
-                case 3: self.mediaPlaying.toggle(); self.showToast(self.mediaPlaying ? "继续播放" : "已暂停")
+                case 3: self.controls.mediaPlaying.toggle(); self.showToast(self.controls.mediaPlaying ? "继续播放" : "已暂停")
                 case 4: self.showToast("切到下一首")
                 case 5: self.showToast("切到上一首")
-                case 7: self.incomingCall = false; self.showToast("已接听来电")
-                case 8: self.incomingCall = false; self.showToast("已挂断来电")
+                case 7: self.controls.incomingCall = false; self.showToast("已接听来电")
+                case 8: self.controls.incomingCall = false; self.showToast("已挂断来电")
                 default: break
                 }
             }
         }
 
-        let workers = Int32(min(3, max(2, ProcessInfo.processInfo.activeProcessorCount - 2)))
+        // Leave performance cores for UIKit 120Hz scrolling when running TCI (JIT overrides to 1 worker in C).
+        let workers = Int32(min(2, max(1, ProcessInfo.processInfo.activeProcessorCount / 3)))
         let initialQuality = Int32(qualityMode.rawValue)
         let requestedEngine = Int32(engineMode.rawValue)
         let autoPickedQuality = !userPickedQuality
@@ -1205,11 +1396,21 @@ final class NCTSimulatorViewModel: ObservableObject {
                 self.isLoaded = true
                 self.hasFrame = false
                 self.loadError = nil
+                self.runtime.stateLock.lock()
+                self.runtime.bgHasEmittedFrame = false
+                self.runtime.bgLastHudSyncTick = 0
+                self.runtime.bgFramesSinceHudSync = 0
+                self.runtime.bgSmoothedFps = 0
+                self.runtime.bgLastPageId = info.home_tab_id
+                self.runtime.bgLastInFocus = false
+                self.runtime.bgLastActiveTab = 0
+                self.runtime.stateLock.unlock()
                 self.syncInputToRuntime(forceFull: true)
                 self.renderSingleFrame(forceFull: true)
                 if self.isRunning {
                     self.startLoop()
                 }
+                self.updateIdleTimer()
             }
         }
     }
@@ -1230,6 +1431,7 @@ final class NCTSimulatorViewModel: ObservableObject {
         tabs = []
         settings = []
         settingValues = [:]
+        updateIdleTimer()
     }
 
     func setRunning(_ running: Bool) {
@@ -1240,6 +1442,7 @@ final class NCTSimulatorViewModel: ObservableObject {
         } else {
             stopLoop()
         }
+        updateIdleTimer()
     }
 
     func setQualityMode(_ mode: SimQualityMode) {
@@ -1306,12 +1509,36 @@ final class NCTSimulatorViewModel: ObservableObject {
         }
     }
 
+    func sendRollerLongPress() {
+        syncInputToRuntime(forceFull: true)
+        let holder = runtime
+        holder.queue.async {
+            guard let ctx = holder.ctx else { return }
+            nct_sim_send_key(ctx, 0 /* ROLLER */, 1 /* LONG */, 0)
+        }
+        if !isRunning {
+            renderSingleFrame(forceFull: true)
+        }
+    }
+
     func sendBackClick() {
         syncInputToRuntime(forceFull: true)
         let holder = runtime
         holder.queue.async {
             guard let ctx = holder.ctx else { return }
             nct_sim_send_key(ctx, 1 /* BACK */, 0 /* CLICK */, 0)
+        }
+        if !isRunning {
+            renderSingleFrame(forceFull: true)
+        }
+    }
+
+    func sendBackLongPress() {
+        syncInputToRuntime(forceFull: true)
+        let holder = runtime
+        holder.queue.async {
+            guard let ctx = holder.ctx else { return }
+            nct_sim_send_key(ctx, 1 /* BACK */, 1 /* LONG */, 0)
         }
         if !isRunning {
             renderSingleFrame(forceFull: true)
@@ -1343,27 +1570,10 @@ final class NCTSimulatorViewModel: ObservableObject {
     }
 
     func exportScreenshotURL() -> URL? {
-        guard let ptr = framePresenter.latestBufferPtr else { return nil }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
-        guard let provider = CGDataProvider(dataInfo: nil, data: ptr, size: runtime.frameByteCount, releaseData: { _, _, _ in }),
-              let cgImg = CGImage(
-                  width: Int(NCT_SIM_W),
-                  height: Int(NCT_SIM_H),
-                  bitsPerComponent: 8,
-                  bitsPerPixel: 32,
-                  bytesPerRow: Int(NCT_SIM_W) * 4,
-                  space: colorSpace,
-                  bitmapInfo: bitmapInfo,
-                  provider: provider,
-                  decode: nil,
-                  shouldInterpolate: true,
-                  intent: .defaultIntent
-              ) else {
+        guard let image = framePresenter.exportBGRAImage(),
+              let png = image.pngData() else {
             return nil
         }
-        let image = UIImage(cgImage: cgImg)
-        guard let png = image.pngData() else { return nil }
         let safeName = (themeShortName.isEmpty ? "theme" : themeShortName)
             .replacingOccurrences(of: "/", with: "_")
         let url = FileManager.default.temporaryDirectory
@@ -1384,11 +1594,10 @@ final class NCTSimulatorViewModel: ObservableObject {
         } else {
             stopLoop()
         }
+        updateIdleTimer()
     }
 
     // MARK: - Background DispatchSourceTimer Pipelined Loop (ProMotion-safe, zero MainThread contention)
-
-    private var smoothedFps: Double = 0
 
     func startLoop() {
         guard isLoaded, !isLoopActive else { return }
@@ -1405,7 +1614,7 @@ final class NCTSimulatorViewModel: ObservableObject {
         holder.lastDemoTick = CACurrentMediaTime()
 
         let timer = DispatchSource.makeTimerSource(queue: holder.queue)
-        timer.schedule(deadline: .now(), repeating: .microseconds(16667), leeway: .microseconds(500))
+        timer.schedule(deadline: .now(), repeating: .microseconds(16667), leeway: .milliseconds(2))
         timer.setEventHandler { [weak self] in
             self?.runPipelinedFrame(generation: gen)
         }
@@ -1472,16 +1681,12 @@ final class NCTSimulatorViewModel: ObservableObject {
         }
 
         let frameStart = CACurrentMediaTime()
-        let slotIdx = holder.ringIndex
-        holder.ringIndex = (holder.ringIndex + 1) % 4
-
         var stats = NCTSimFrameStats()
         var cInput = snap.input
         let useMetal = holder.useMetal
         let rendered = Self.renderSlot(
             ctx: ctx,
             holder: holder,
-            slotIdx: slotIdx,
             input: &cInput,
             dt: dt,
             forceFull: snap.forceFull,
@@ -1492,17 +1697,69 @@ final class NCTSimulatorViewModel: ObservableObject {
 
         if let rendered {
             let totalElapsed = CACurrentMediaTime() - frameStart
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.framePresenter.presentFrame(
-                    bufferPtr: rendered.bufferPtr,
-                    bytesPerRow: Int(NCT_SIM_W) * 4,
-                    cgImageFallback: rendered.cgImageFallback
-                )
-                self.recordFrameCompleted(stats: stats, frameWallSec: totalElapsed)
+            // Upload & blit Metal off the Main Thread completely!
+            framePresenter.presentFromBackground(
+                bufferPtr: rendered.bufferPtr,
+                bytesPerRow: Int(NCT_SIM_W) * 4,
+                cgImageFallback: rendered.cgImageFallback
+            )
+
+            // Throttle Main Thread HUD/page updates to ~2 Hz (or discrete page/focus change)
+            let doneTick = CACurrentMediaTime()
+            holder.bgFramesSinceHudSync += 1
+            if holder.bgLastHudSyncTick == 0 {
+                holder.bgLastHudSyncTick = doneTick
             }
-            if totalElapsed > 0.028 {
-                usleep(500)
+            let elapsedSinceHud = doneTick - holder.bgLastHudSyncTick
+            let isFirstFrame = !holder.bgHasEmittedFrame
+            let hudDue = elapsedSinceHud >= 0.5 || stats.frame_index == 0
+            let pageChanged = (holder.bgLastPageId != stats.current_page) ||
+                              (holder.bgLastInFocus != stats.in_focus) ||
+                              (holder.bgLastActiveTab != Int(stats.active_tab_index))
+
+            var fpsVal: Double? = nil
+            if hudDue {
+                let instFps = elapsedSinceHud > 0.05
+                    ? min(60.0, Double(holder.bgFramesSinceHudSync) / elapsedSinceHud)
+                    : min(60.0, 1.0 / max(totalElapsed, 1.0 / 60.0))
+                holder.bgSmoothedFps = holder.bgSmoothedFps == 0 ? instFps : (holder.bgSmoothedFps * 0.6 + instFps * 0.4)
+                holder.bgFramesSinceHudSync = 0
+                holder.bgLastHudSyncTick = doneTick
+                fpsVal = holder.bgSmoothedFps
+            }
+            if isFirstFrame || pageChanged || hudDue {
+                holder.bgHasEmittedFrame = true
+                holder.bgLastPageId = stats.current_page
+                holder.bgLastInFocus = stats.in_focus
+                holder.bgLastActiveTab = Int(stats.active_tab_index)
+
+                let capturedStats = stats
+                let capturedFps = fpsVal
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if isFirstFrame {
+                        self.markFirstFrameReady()
+                    }
+                    if let capturedFps {
+                        self.hudStats.fps = capturedFps
+                        self.hudStats.frameMs = Double(capturedStats.total_us) / 1000.0
+                        self.hudStats.updateMs = Double(capturedStats.update_us) / 1000.0
+                        self.hudStats.drawMs = Double(capturedStats.draw_us) / 1000.0
+                        self.hudStats.dirtyStrips = capturedStats.dirty_strips
+                        self.hudStats.liveSpeedKmh = Int(capturedStats.live_speed_kmh.rounded())
+                    }
+                    if pageChanged {
+                        if self.currentPageId != capturedStats.current_page { self.currentPageId = capturedStats.current_page }
+                        if self.inFocus != capturedStats.in_focus { self.inFocus = capturedStats.in_focus }
+                        if self.activeTabIndex != Int(capturedStats.active_tab_index) { self.activeTabIndex = Int(capturedStats.active_tab_index) }
+                    }
+                }
+            }
+
+            // Yield CPU breathing room to UIKit/gestures when TCI frames take >15ms (JIT frames ~1-3ms never sleep)
+            if totalElapsed > 0.015 {
+                let yieldUs = useconds_t(min(12_000, max(4_000, Int(totalElapsed * 300_000))))
+                usleep(yieldUs)
             }
         } else if stats.had_error {
             let errText = Self.cString(stats.error_message)
@@ -1521,10 +1778,7 @@ final class NCTSimulatorViewModel: ObservableObject {
         holder.stateLock.unlock()
     }
 
-    private var lastHudSyncTick: CFTimeInterval = 0
-    private var framesSinceHudSync: Int = 0
-
-    private func recordFrameCompleted(stats: NCTSimFrameStats, frameWallSec: Double) {
+    private func markFirstFrameReady() {
         if !hasFrame {
             hasFrame = true
             try? FileManager.default.removeItem(at: crashGuardURL)
@@ -1536,30 +1790,6 @@ final class NCTSimulatorViewModel: ObservableObject {
                 pendingPersistFileName = nil
             }
         }
-
-        let now = CACurrentMediaTime()
-        framesSinceHudSync += 1
-        if lastHudSyncTick == 0 {
-            lastHudSyncTick = now
-        }
-        let elapsed = now - lastHudSyncTick
-
-        // Throttle leaf HUD updates to ~2 Hz (500 ms) using a jitter-free frame-count window
-        if elapsed >= 0.5 || stats.frame_index == 0 {
-            let instFps = elapsed > 0.05 ? min(60.0, Double(framesSinceHudSync) / elapsed) : min(60.0, 1.0 / max(frameWallSec, 1.0 / 60.0))
-            smoothedFps = smoothedFps == 0 ? instFps : (smoothedFps * 0.6 + instFps * 0.4)
-            framesSinceHudSync = 0
-            lastHudSyncTick = now
-            hudStats.fps = smoothedFps
-            hudStats.frameMs = Double(stats.total_us) / 1000.0
-            hudStats.updateMs = Double(stats.update_us) / 1000.0
-            hudStats.drawMs = Double(stats.draw_us) / 1000.0
-            hudStats.dirtyStrips = stats.dirty_strips
-            hudStats.liveSpeedKmh = Int(stats.live_speed_kmh.rounded())
-        }
-        if currentPageId != stats.current_page { currentPageId = stats.current_page }
-        if inFocus != stats.in_focus { inFocus = stats.in_focus }
-        if activeTabIndex != Int(stats.active_tab_index) { activeTabIndex = Int(stats.active_tab_index) }
     }
 
     func renderSingleFrame(dt: Float = 0.033, forceFull: Bool = false) {
@@ -1569,18 +1799,15 @@ final class NCTSimulatorViewModel: ObservableObject {
         let snap = holder.snapshot
         holder.stateLock.unlock()
 
-        let useMetal = framePresenter.isMetalReady
+        let useMetal = holder.useMetal
         holder.queue.async { [weak self] in
             guard let ctx = holder.ctx else { return }
             let start = CACurrentMediaTime()
-            let slotIdx = holder.ringIndex
-            holder.ringIndex = (holder.ringIndex + 1) % 4
             var stats = NCTSimFrameStats()
             var cInput = snap.input
             let rendered = Self.renderSlot(
                 ctx: ctx,
                 holder: holder,
-                slotIdx: slotIdx,
                 input: &cInput,
                 dt: dt,
                 forceFull: forceFull,
@@ -1591,17 +1818,29 @@ final class NCTSimulatorViewModel: ObservableObject {
             let errText = stats.had_error ? Self.cString(stats.error_message) : nil
             let elapsed = CACurrentMediaTime() - start
 
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if let rendered {
-                    self.framePresenter.presentFrame(
-                        bufferPtr: rendered.bufferPtr,
-                        bytesPerRow: Int(NCT_SIM_W) * 4,
-                        cgImageFallback: rendered.cgImageFallback
-                    )
-                    self.lastHudSyncTick = 0
-                    self.recordFrameCompleted(stats: stats, frameWallSec: elapsed)
-                } else if let errText, !errText.isEmpty {
+            if let rendered {
+                self?.framePresenter.presentFromBackground(
+                    bufferPtr: rendered.bufferPtr,
+                    bytesPerRow: Int(NCT_SIM_W) * 4,
+                    cgImageFallback: rendered.cgImageFallback
+                )
+                let instFps = min(60.0, 1.0 / max(elapsed, 1.0 / 60.0))
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.markFirstFrameReady()
+                    self.hudStats.fps = instFps
+                    self.hudStats.frameMs = Double(stats.total_us) / 1000.0
+                    self.hudStats.updateMs = Double(stats.update_us) / 1000.0
+                    self.hudStats.drawMs = Double(stats.draw_us) / 1000.0
+                    self.hudStats.dirtyStrips = stats.dirty_strips
+                    self.hudStats.liveSpeedKmh = Int(stats.live_speed_kmh.rounded())
+                    if self.currentPageId != stats.current_page { self.currentPageId = stats.current_page }
+                    if self.inFocus != stats.in_focus { self.inFocus = stats.in_focus }
+                    if self.activeTabIndex != Int(stats.active_tab_index) { self.activeTabIndex = Int(stats.active_tab_index) }
+                }
+            } else if let errText, !errText.isEmpty {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
                     try? FileManager.default.removeItem(at: self.crashGuardURL)
                     self.loadError = errText
                     self.stopLoop()
@@ -1618,7 +1857,6 @@ final class NCTSimulatorViewModel: ObservableObject {
     private nonisolated static func renderSlot(
         ctx: OpaquePointer,
         holder: SimRuntimeHolder,
-        slotIdx: Int,
         input: inout NCTSimInput,
         dt: Float,
         forceFull: Bool,
@@ -1626,7 +1864,7 @@ final class NCTSimulatorViewModel: ObservableObject {
         needCGImageFallback: Bool,
         stats: inout NCTSimFrameStats
     ) -> RenderedSlot? {
-        let slotPtr = holder.ringBuffers[slotIdx]
+        let slotPtr = holder.frameBuffer
         let stride = Int32(NCT_SIM_W * 4)
         let ok = nct_sim_render_frame_ex(ctx, &input, dt, forceFull, slotPtr.assumingMemoryBound(to: UInt8.self), stride, true, &stats)
         guard ok else { return nil }
@@ -1645,7 +1883,7 @@ final class NCTSimulatorViewModel: ObservableObject {
         return RenderedSlot(bufferPtr: UnsafeRawPointer(slotPtr), cgImageFallback: nil)
     }
 
-    private func showToast(_ text: String) {
+    func showToast(_ text: String) {
         toastText = text
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_200_000_000)
@@ -1659,43 +1897,44 @@ final class NCTSimulatorViewModel: ObservableObject {
 
     private func buildCInput() -> NCTSimInput {
         var inp = NCTSimInput()
-        inp.speed_kmh = Float(gear.isParked ? 0 : speedKmh)
-        inp.warn_kmh = warnKmh > 0 ? Int16(warnKmh) : Int16(-9999)
-        inp.mph = mphUnit
-        inp.gear_slot = gear.gearSlot
-        inp.gear_mark = gear.gearMark
-        Self.writeCString(gear.gearName, into: &inp.gear_name)
-        inp.gear_kind = gear.gearKind
-        if charging {
+        let c = controls
+        inp.speed_kmh = Float(c.gear.isParked ? 0 : c.speedKmh)
+        inp.warn_kmh = c.warnKmh > 0 ? Int16(c.warnKmh) : Int16(-9999)
+        inp.mph = c.mphUnit
+        inp.gear_slot = c.gear.gearSlot
+        inp.gear_mark = c.gear.gearMark
+        Self.writeCString(c.gear.gearName, into: &inp.gear_name)
+        inp.gear_kind = c.gear.gearKind
+        if c.charging {
             inp.ride_state = 3
-        } else if gear.isParked {
+        } else if c.gear.isParked {
             inp.ride_state = 1
         } else {
             inp.ride_state = 2
         }
-        inp.parked = gear.isParked && inp.speed_kmh <= 5
+        inp.parked = c.gear.isParked && inp.speed_kmh <= 5
 
-        inp.power_w = charging ? -650 : (gear.isParked ? 0 : Float(powerW))
+        inp.power_w = c.charging ? -650 : (c.gear.isParked ? 0 : Float(c.powerW))
         inp.power_max = 4000
         inp.power_min = -1500
         inp.regen_set = 2
-        inp.full_level = UInt8(max(0, min(3, fullPowerLevel)))
-        inp.nitro_on = nitroOn && !gear.isParked
-        inp.nitro_ready = nitroLevel > 0.1
-        inp.nitro_level = Float(nitroLevel)
+        inp.full_level = UInt8(max(0, min(3, c.fullPowerLevel)))
+        inp.nitro_on = c.nitroOn && !c.gear.isParked
+        inp.nitro_ready = c.nitroLevel > 0.1
+        inp.nitro_level = Float(c.nitroLevel)
 
-        inp.battery_pct = Int16(max(0, min(100, Int(batteryPct))))
-        inp.range_km = Float(batteryPct * 0.87)
+        inp.battery_pct = Int16(max(0, min(100, Int(c.batteryPct))))
+        inp.range_km = Float(c.batteryPct * 0.87)
         inp.battery_temp = 0
-        inp.charging = charging
-        inp.battery_full = batteryFull
-        inp.charge_min = charging ? Int32(max(5, (100 - Int(batteryPct)) * 2)) : -9999
+        inp.charging = c.charging
+        inp.battery_full = c.batteryFull
+        inp.charge_min = c.charging ? Int32(max(5, (100 - Int(c.batteryPct)) * 2)) : -9999
 
         inp.odo_km = 1286.4
         inp.trip_km = 12.8
         inp.trip_seconds = 1920
         inp.trip_avg = 24.0
-        inp.trip_top = max(Float(speedKmh), 48.0)
+        inp.trip_top = max(Float(c.speedKmh), 48.0)
         inp.trip_wh = 412.0
         inp.tire_bar_front = 2.4
         inp.tire_bar_rear = 2.6
@@ -1703,75 +1942,82 @@ final class NCTSimulatorViewModel: ObservableObject {
         inp.tire_c_rear = 33
 
         var lights: UInt32 = 0
-        if turnLeft || hazardLights { lights |= (1 << 0) }
-        if turnRight || hazardLights { lights |= (1 << 1) }
-        if lowBeam { lights |= (1 << 2) }
-        if highBeam { lights |= (1 << 3) }
-        if brakeOn { lights |= (1 << 4) }
-        if !gear.isParked { lights |= (1 << 5) } else { lights |= (1 << 6) }
-        if charging { lights |= (1 << 7) }
-        if btConnected { lights |= (1 << 8) }
-        if tcsOff { lights |= (1 << 9) }
-        if hazardLights { lights |= (1 << 10) }
-        if cruiseOn { lights |= (1 << 13) }
-        if lowBeam { lights |= (1 << 14) }
-        if sideStand { lights |= (1 << 15) }
-        if gear == .reverse { lights |= (1 << 17) }
-        if gear == .hold { lights |= (1 << 18) }
+        if c.turnLeft || c.hazardLights { lights |= (1 << 0) }
+        if c.turnRight || c.hazardLights { lights |= (1 << 1) }
+        if c.lowBeam { lights |= (1 << 2) }
+        if c.highBeam { lights |= (1 << 3) }
+        if c.brakeOn { lights |= (1 << 4) }
+        if !c.gear.isParked { lights |= (1 << 5) } else { lights |= (1 << 6) }
+        if c.charging { lights |= (1 << 7) }
+        if c.btConnected { lights |= (1 << 8) }
+        if c.tcsOff { lights |= (1 << 9) }
+        if c.hazardLights { lights |= (1 << 10) }
+        if c.cruiseOn { lights |= (1 << 13) }
+        if c.lowBeam { lights |= (1 << 14) }
+        if c.sideStand { lights |= (1 << 15) }
+        if c.gear == .reverse { lights |= (1 << 17) }
+        if c.gear == .hold { lights |= (1 << 18) }
         inp.lights = lights
-        inp.abs_state = absFault ? 4 : 1
+        inp.abs_state = c.absFault ? 4 : 1
         inp.abs_work = false
-        inp.fault_code = absFault ? 21 : 0
+        inp.fault_code = c.absFault ? 21 : 0
 
-        let now = Date()
-        let cal = Calendar.current
-        let comp = cal.dateComponents([.year, .month, .day, .hour, .minute], from: now)
-        inp.clock_min = Int16((comp.hour ?? 10) * 60 + (comp.minute ?? 58))
-        inp.year = Int16(comp.year ?? 2026)
-        inp.month = UInt8(comp.month ?? 12)
-        inp.day = UInt8(comp.day ?? 28)
-        inp.temp_c = Float(tempC)
-        inp.weather = weather.rawValue
-        inp.weather_lv = (weather == .rain || weather == .snow) ? 2 : 0
-        inp.night = isNight
-        inp.uvi = isNight ? 0 : 4
+        let epochSec = Date().timeIntervalSince1970
+        let minEpoch = Int64(epochSec / 60.0)
+        if minEpoch != cachedCalMinuteEpoch {
+            cachedCalMinuteEpoch = minEpoch
+            let comp = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: Date(timeIntervalSince1970: epochSec))
+            cachedClockMin = Int16((comp.hour ?? 10) * 60 + (comp.minute ?? 58))
+            cachedYear = Int16(comp.year ?? 2026)
+            cachedMonth = UInt8(comp.month ?? 12)
+            cachedDay = UInt8(comp.day ?? 29)
+        }
+        inp.clock_min = cachedClockMin
+        inp.year = cachedYear
+        inp.month = cachedMonth
+        inp.day = cachedDay
+        inp.temp_c = Float(c.tempC)
+        inp.weather = c.weather.rawValue
+        inp.weather_lv = (c.weather == .rain || c.weather == .snow) ? 2 : 0
+        inp.night = c.isNight
+        inp.uvi = c.isNight ? 0 : 4
         inp.gsm = 4
         inp.gps = 2
 
-        inp.media_link = btConnected
-        inp.media_playing = mediaPlaying
-        Self.writeCString(mediaTitle, into: &inp.media_title)
-        Self.writeCString(mediaArtist, into: &inp.media_artist)
-        Self.writeCString(mediaLyric, into: &inp.media_lyric)
+        inp.media_link = c.btConnected
+        inp.media_playing = c.mediaPlaying
+        Self.writeCString(c.mediaTitle, into: &inp.media_title)
+        Self.writeCString(c.mediaArtist, into: &inp.media_artist)
+        Self.writeCString(c.mediaLyric, into: &inp.media_lyric)
         Self.writeCString("星光照亮前行的夜色", into: &inp.media_lyric_prev)
-        inp.media_pos_s = Int32(Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 210))
+        inp.media_pos_s = Int32(epochSec.truncatingRemainder(dividingBy: 210))
         inp.media_len_s = 236
         inp.media_cover_id = 1
         inp.media_volume = 70
-        inp.media_card = mediaCard
+        inp.media_card = c.mediaCard
 
-        inp.nav_on = navOn
-        inp.nav_turn = navTurn.rawValue
-        inp.nav_card = navOn ? 3 /* RIGHT */ : 0
+        inp.nav_on = c.navOn
+        inp.nav_turn = c.navTurn.rawValue
+        inp.nav_card = c.navOn ? 3 /* RIGHT */ : 0
         inp.nav_lights = 3
-        inp.nav_step_m = Int32(navStepM)
+        inp.nav_step_m = Int32(c.navStepM)
         inp.nav_left_m = 2850
         inp.nav_left_s = 420
         inp.nav_total_m = 6400
-        Self.writeCString(navRoad, into: &inp.nav_road)
+        Self.writeCString(c.navRoad, into: &inp.nav_road)
 
-        inp.call_state = incomingCall ? 1 : 0
+        inp.call_state = c.incomingCall ? 1 : 0
         inp.call_seconds = 0
         Self.writeCString("车友 · 林川", into: &inp.call_name)
         Self.writeCString("138-0013-8000", into: &inp.call_number)
 
-        inp.alert_active = alertActive
+        inp.alert_active = c.alertActive
         inp.alert_kind = 7 /* BATTTEMP */
         inp.alert_level = 2
         inp.alert_param = 1
-        Self.writeCString(alertText, into: &inp.alert_text)
+        Self.writeCString(c.alertText, into: &inp.alert_text)
 
-        inp.minimal_mode = minimalMode
+        inp.minimal_mode = c.minimalMode
         inp.high_contrast = false
         inp.text_size = 0
         return inp

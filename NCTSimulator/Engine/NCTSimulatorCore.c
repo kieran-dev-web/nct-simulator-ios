@@ -1937,7 +1937,7 @@ static void build_stub_page(NCTSimContext *ctx) {
     snprintf(ctx->model_mem->unit_kmh, sizeof(ctx->model_mem->unit_kmh), "km/h");
     snprintf(ctx->model_mem->unit_mph, sizeof(ctx->model_mem->unit_mph), "mph");
     snprintf(ctx->model_mem->about_text, sizeof(ctx->model_mem->about_text),
-             "NCT模拟器 v1.1.1\nARM64 JIT + 零 JIT (TCI) 双引擎\n支持 API 12–14 主题实时交互预览");
+             "NCT模拟器 v1.1.2\nARM64 JIT + 零 JIT (TCI) 双引擎\n支持 API 12–14 主题实时交互预览");
 
     /* Wire up ncg_g_model_t block pointers & sizes */
     ncg_g_model_t *m = &ctx->model_mem->model;
@@ -3354,7 +3354,7 @@ bool nct_sim_render_frame_ex(
         dc.nworkers = nworkers;
 
         if (nworkers > 1) {
-            dispatch_apply_f((size_t)nworkers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &dc, draw_worker_slice_fn);
+            dispatch_apply_f((size_t)nworkers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), &dc, draw_worker_slice_fn);
         } else {
             draw_worker_slice_fn(&dc, 0);
         }

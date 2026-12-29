@@ -202,14 +202,17 @@ struct CockpitSecondaryButtonStyle: ButtonStyle {
 }
 
 enum Haptics {
+    private static let impactLight = UIImpactFeedbackGenerator(style: .light)
+    private static let notifGen = UINotificationFeedbackGenerator()
+
     static func light() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        impactLight.impactOccurred()
     }
     static func success() {
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        notifGen.notificationOccurred(.success)
     }
     static func error() {
-        UINotificationFeedbackGenerator().notificationOccurred(.error)
+        notifGen.notificationOccurred(.error)
     }
 }
 

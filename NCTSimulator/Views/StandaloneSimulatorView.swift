@@ -202,7 +202,7 @@ struct StandaloneSimulatorView: View {
                         quickSwitchBar
                     }
 
-                    CockpitControlDeckCard(sim: sim, selectedPanel: $selectedPanel)
+                    CockpitControlDeckCard(sim: sim, controls: sim.controls, selectedPanel: $selectedPanel)
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 2)
@@ -243,7 +243,7 @@ struct StandaloneSimulatorView: View {
                 .frame(maxWidth: .infinity)
 
                 ScrollView {
-                    CockpitControlDeckCard(sim: sim, selectedPanel: $selectedPanel)
+                    CockpitControlDeckCard(sim: sim, controls: sim.controls, selectedPanel: $selectedPanel)
                         .padding(.bottom, 20)
                 }
                 .frame(width: 380)
@@ -304,6 +304,14 @@ struct StandaloneSimulatorView: View {
                             showLandscapeHUD.toggle()
                         }
                     }
+                    .gesture(
+                        DragGesture(minimumDistance: 36, coordinateSpace: .local)
+                            .onEnded { value in
+                                guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                                Haptics.light()
+                                sim.sendRollerScroll(value.translation.width < 0 ? 1 : -1)
+                            }
+                    )
             }
 
             if showLandscapeHUD {

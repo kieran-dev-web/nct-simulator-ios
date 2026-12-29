@@ -52,6 +52,19 @@ struct CockpitPinnedStageView: View {
                         .equatable()
                         .aspectRatio(854.0 / 480.0, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            Haptics.light()
+                            onFullscreen()
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 36, coordinateSpace: .local)
+                                .onEnded { value in
+                                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                                    Haptics.light()
+                                    sim.sendRollerScroll(value.translation.width < 0 ? 1 : -1)
+                                }
+                        )
                 } else if sim.isLoading {
                     VStack(spacing: 8) {
                         ProgressView()
@@ -136,7 +149,7 @@ struct CockpitPinnedStageView: View {
                         Image(systemName: sim.demoRideEnabled ? "waveform.path.ecg" : "figure.outdoor.cycle")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(sim.demoRideEnabled ? CockpitTheme.accentButtonText : CockpitTheme.textPrimary)
-                            .frame(width: 28, height: 26)
+                            .frame(width: 34, height: 32)
                             .background(sim.demoRideEnabled ? CockpitTheme.accent : CockpitTheme.fieldBackground)
                             .clipShape(Circle())
                     }
@@ -149,7 +162,7 @@ struct CockpitPinnedStageView: View {
                         Image(systemName: sim.isRunning ? "pause.fill" : "play.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(CockpitTheme.textPrimary)
-                            .frame(width: 28, height: 26)
+                            .frame(width: 34, height: 32)
                             .background(CockpitTheme.fieldBackground)
                             .clipShape(Circle())
                     }
@@ -157,9 +170,9 @@ struct CockpitPinnedStageView: View {
 
                     Button(action: onFullscreen) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(CockpitTheme.textPrimary)
-                            .frame(width: 28, height: 26)
+                            .frame(width: 34, height: 32)
                             .background(CockpitTheme.fieldBackground)
                             .clipShape(Circle())
                     }
@@ -239,18 +252,22 @@ struct CockpitCompactHandlebarBar: View {
     var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
-                rollerButton(title: "上滚", icon: "chevron.up") {
+                rollerButton(title: "上滚", icon: "chevron.up", action: {
                     sim.sendRollerScroll(-1)
-                }
-                rollerButton(title: "确认", icon: "circle.inset.filled", accent: true) {
+                })
+                rollerButton(title: "确认", icon: "circle.inset.filled", accent: true, action: {
                     sim.sendRollerClick()
-                }
-                rollerButton(title: "下滚", icon: "chevron.down") {
+                }, onLongPress: {
+                    sim.sendRollerLongPress()
+                })
+                rollerButton(title: "下滚", icon: "chevron.down", action: {
                     sim.sendRollerScroll(1)
-                }
-                rollerButton(title: "返回", icon: "arrow.uturn.backward") {
+                })
+                rollerButton(title: "返回", icon: "arrow.uturn.backward", action: {
                     sim.sendBackClick()
-                }
+                }, onLongPress: {
+                    sim.sendBackLongPress()
+                })
             }
 
             let visibleTabs = sim.tabs.filter { !$0.hidden }
@@ -286,7 +303,13 @@ struct CockpitCompactHandlebarBar: View {
         )
     }
 
-    private func rollerButton(title: String, icon: String, accent: Bool = false, action: @escaping () -> Void) -> some View {
+    private func rollerButton(
+        title: String,
+        icon: String,
+        accent: Bool = false,
+        action: @escaping () -> Void,
+        onLongPress: (() -> Void)? = nil
+    ) -> some View {
         Button {
             Haptics.light()
             action()
@@ -299,7 +322,7 @@ struct CockpitCompactHandlebarBar: View {
             }
             .foregroundStyle(accent ? CockpitTheme.accent : CockpitTheme.textPrimary)
             .frame(maxWidth: .infinity)
-            .frame(height: 34)
+            .frame(height: 36)
             .background(accent ? CockpitTheme.accentSoft : CockpitTheme.fieldBackground)
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(
@@ -307,6 +330,14 @@ struct CockpitCompactHandlebarBar: View {
                     .stroke(accent ? CockpitTheme.accent.opacity(0.45) : CockpitTheme.border, lineWidth: 1)
             )
         }
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45)
+                .onEnded { _ in
+                    guard let onLongPress else { return }
+                    Haptics.success()
+                    onLongPress()
+                }
+        )
     }
 }
 
@@ -314,6 +345,7 @@ struct CockpitCompactHandlebarBar: View {
 
 struct CockpitControlDeckCard: View {
     @ObservedObject var sim: NCTSimulatorViewModel
+    @ObservedObject var controls: CockpitControls
     @Binding var selectedPanel: SimDeckPanel
     @Environment(\.openURL) private var openURL
 
@@ -358,13 +390,25 @@ struct CockpitControlDeckCard: View {
 
     private var ridePanel: some View {
         VStack(spacing: 12) {
-            // 1-tap Scenario Presets
+            // 1-tap Scenario Presets + Reset
             VStack(alignment: .leading, spacing: 6) {
-                Text("场景预设")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(CockpitTheme.textSecondary)
+                HStack {
+                    Text("场景预设")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(CockpitTheme.textSecondary)
+                    Spacer()
+                    Button {
+                        sim.resetControlsToDefault()
+                        Haptics.light()
+                    } label: {
+                        Label("重置默认", systemImage: "arrow.counterclockwise")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(CockpitTheme.accent)
+                    }
+                }
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                     ForEach(SimRidePreset.allCases) { preset in
+                        let active = controls.activePreset == preset && !sim.demoRideEnabled
                         Button {
                             sim.applyRidePreset(preset)
                             Haptics.light()
@@ -375,14 +419,14 @@ struct CockpitControlDeckCard: View {
                                 Text(preset.title)
                                     .font(.caption.weight(.semibold))
                             }
-                            .foregroundStyle(CockpitTheme.textPrimary)
+                            .foregroundStyle(active ? CockpitTheme.accentButtonText : CockpitTheme.textPrimary)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(CockpitTheme.fieldBackground)
+                            .padding(.vertical, 8)
+                            .background(active ? CockpitTheme.accent : CockpitTheme.fieldBackground)
                             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .stroke(CockpitTheme.border, lineWidth: 1)
+                                    .stroke(active ? CockpitTheme.accent : CockpitTheme.border, lineWidth: 1)
                             )
                         }
                     }
@@ -396,15 +440,17 @@ struct CockpitControlDeckCard: View {
                     .foregroundStyle(CockpitTheme.textSecondary)
                 HStack(spacing: 6) {
                     ForEach(SimGearPreset.allCases) { g in
-                        let selected = sim.gear == g
+                        let selected = controls.gear == g
                         Button {
-                            sim.gear = g
+                            sim.exitDemoModeForManualControl()
+                            controls.activePreset = nil
+                            controls.gear = g
                             if g.isParked {
-                                sim.speedKmh = 0
-                                sim.powerW = 0
-                            } else if sim.speedKmh == 0 {
-                                sim.speedKmh = 28
-                                sim.powerW = 1600
+                                controls.speedKmh = 0
+                                controls.powerW = 0
+                            } else if controls.speedKmh == 0 {
+                                controls.speedKmh = 28
+                                controls.powerW = 1600
                             }
                             sim.requestImmediateRender()
                             Haptics.light()
@@ -413,7 +459,7 @@ struct CockpitControlDeckCard: View {
                                 .font(.system(.caption, design: .monospaced).weight(.bold))
                                 .foregroundStyle(selected ? CockpitTheme.accentButtonText : CockpitTheme.textPrimary)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7)
+                                .padding(.vertical, 8)
                                 .background(selected ? CockpitTheme.accent : CockpitTheme.fieldBackground)
                                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
@@ -422,52 +468,54 @@ struct CockpitControlDeckCard: View {
             }
 
             sliderRow(
-                title: sim.mphUnit ? "车速 (mph)" : "车速 (km/h)",
-                valueText: "\(Int(sim.mphUnit ? sim.speedKmh * 0.621371 : sim.speedKmh))",
-                value: $sim.speedKmh,
+                title: controls.mphUnit ? "车速 (mph)" : "车速 (km/h)",
+                valueText: "\(Int(controls.mphUnit ? controls.speedKmh * 0.621371 : controls.speedKmh))",
+                value: $controls.speedKmh,
                 range: 0...120,
-                step: 1
+                step: 1,
+                overridesDemo: true
             )
 
             sliderRow(
                 title: "功率 (W · 负值为回收)",
-                valueText: String(format: "%.2f kW", sim.powerW / 1000.0),
-                value: $sim.powerW,
+                valueText: String(format: "%.2f kW", controls.powerW / 1000.0),
+                value: $controls.powerW,
                 range: -1500...4500,
-                step: 50
+                step: 50,
+                overridesDemo: true
             )
 
             sliderRow(
                 title: "电量",
-                valueText: "\(Int(sim.batteryPct))%",
-                value: $sim.batteryPct,
+                valueText: "\(Int(controls.batteryPct))%",
+                value: $controls.batteryPct,
                 range: 0...100,
                 step: 1
             )
 
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                toggleChip(title: "氮气喷射", icon: "flame.fill", isOn: $sim.nitroOn, tint: CockpitTheme.warning)
-                toggleChip(title: "充电中", icon: "bolt.batteryblock.fill", isOn: $sim.charging, tint: CockpitTheme.accent)
-                toggleChip(title: "已充满", icon: "battery.100", isOn: $sim.batteryFull, tint: CockpitTheme.accent)
-                toggleChip(title: "英制 mph", icon: "speedometer", isOn: $sim.mphUnit, tint: CockpitTheme.accent)
+                toggleChip(title: "氮气喷射", icon: "flame.fill", isOn: $controls.nitroOn, tint: CockpitTheme.warning, activeTextColor: .black)
+                toggleChip(title: "充电中", icon: "bolt.batteryblock.fill", isOn: $controls.charging, tint: CockpitTheme.accent, activeTextColor: .black)
+                toggleChip(title: "已充满", icon: "battery.100", isOn: $controls.batteryFull, tint: CockpitTheme.accent, activeTextColor: .black)
+                toggleChip(title: "英制 mph", icon: "speedometer", isOn: $controls.mphUnit, tint: CockpitTheme.accent, activeTextColor: .black)
             }
         }
     }
 
     private var lightsPanel: some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-            toggleChip(title: "左转向", icon: "arrow.left", isOn: $sim.turnLeft, tint: CockpitTheme.accent)
-            toggleChip(title: "右转向", icon: "arrow.right", isOn: $sim.turnRight, tint: CockpitTheme.accent)
-            toggleChip(title: "双闪", icon: "exclamationmark.triangle.fill", isOn: $sim.hazardLights, tint: CockpitTheme.warning)
-            toggleChip(title: "近光灯", icon: "light.beacon.min", isOn: $sim.lowBeam, tint: CockpitTheme.accent)
-            toggleChip(title: "远光灯", icon: "headlight.high.beam.fill", isOn: $sim.highBeam, tint: .blue)
-            toggleChip(title: "刹车", icon: "hand.raised.fill", isOn: $sim.brakeOn, tint: CockpitTheme.danger)
-            toggleChip(title: "巡航", icon: "gauge.with.needle", isOn: $sim.cruiseOn, tint: CockpitTheme.accent)
-            toggleChip(title: "边撑", icon: "figure.stand", isOn: $sim.sideStand, tint: CockpitTheme.warning)
-            toggleChip(title: "ABS 故障", icon: "abs.brakesignal", isOn: $sim.absFault, tint: CockpitTheme.danger)
-            toggleChip(title: "TCS 关闭", icon: "car.rear.and.tire.marks", isOn: $sim.tcsOff, tint: CockpitTheme.warning)
-            toggleChip(title: "蓝牙连接", icon: "dot.radiowaves.left.and.right", isOn: $sim.btConnected, tint: .cyan)
-            toggleChip(title: "简洁模式", icon: "sparkles", isOn: $sim.minimalMode, tint: CockpitTheme.accent)
+            toggleChip(title: "左转向", icon: "arrow.left", isOn: $controls.turnLeft, tint: CockpitTheme.accent, activeTextColor: .black)
+            toggleChip(title: "右转向", icon: "arrow.right", isOn: $controls.turnRight, tint: CockpitTheme.accent, activeTextColor: .black)
+            toggleChip(title: "双闪", icon: "exclamationmark.triangle.fill", isOn: $controls.hazardLights, tint: CockpitTheme.warning, activeTextColor: .black)
+            toggleChip(title: "近光灯", icon: "light.beacon.min", isOn: $controls.lowBeam, tint: CockpitTheme.accent, activeTextColor: .black)
+            toggleChip(title: "远光灯", icon: "headlight.high.beam.fill", isOn: $controls.highBeam, tint: .blue, activeTextColor: .white)
+            toggleChip(title: "刹车", icon: "hand.raised.fill", isOn: $controls.brakeOn, tint: CockpitTheme.danger, activeTextColor: .white)
+            toggleChip(title: "巡航", icon: "gauge.with.needle", isOn: $controls.cruiseOn, tint: CockpitTheme.accent, activeTextColor: .black)
+            toggleChip(title: "边撑", icon: "figure.stand", isOn: $controls.sideStand, tint: CockpitTheme.warning, activeTextColor: .black)
+            toggleChip(title: "ABS 故障", icon: "abs.brakesignal", isOn: $controls.absFault, tint: CockpitTheme.danger, activeTextColor: .white)
+            toggleChip(title: "TCS 关闭", icon: "car.rear.and.tire.marks", isOn: $controls.tcsOff, tint: CockpitTheme.warning, activeTextColor: .black)
+            toggleChip(title: "蓝牙连接", icon: "dot.radiowaves.left.and.right", isOn: $controls.btConnected, tint: .cyan, activeTextColor: .black)
+            toggleChip(title: "简洁模式", icon: "sparkles", isOn: $controls.minimalMode, tint: CockpitTheme.accent, activeTextColor: .black)
         }
     }
 
@@ -480,9 +528,9 @@ struct CockpitControlDeckCard: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(SimWeatherPreset.allCases) { w in
-                            let sel = sim.weather == w
+                            let sel = controls.weather == w
                             Button {
-                                sim.weather = w
+                                controls.weather = w
                                 sim.requestImmediateRender()
                             } label: {
                                 Text(w.label)
@@ -500,22 +548,22 @@ struct CockpitControlDeckCard: View {
 
             sliderRow(
                 title: "气温",
-                valueText: "\(Int(sim.tempC))°C",
-                value: $sim.tempC,
+                valueText: "\(Int(controls.tempC))°C",
+                value: $controls.tempC,
                 range: -10...45,
                 step: 1
             )
 
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                toggleChip(title: "夜间模式", icon: "moon.stars.fill", isOn: $sim.isNight, tint: .indigo)
-                toggleChip(title: "导航卡片", icon: "location.north.fill", isOn: $sim.navOn, tint: CockpitTheme.accent)
-                toggleChip(title: "音乐播放", icon: "music.note", isOn: $sim.mediaPlaying, tint: CockpitTheme.accent)
-                toggleChip(title: "音乐小卡", icon: "rectangle.inset.bottomleft.filled", isOn: $sim.mediaCard, tint: CockpitTheme.accent)
-                toggleChip(title: "模拟来电", icon: "phone.fill", isOn: $sim.incomingCall, tint: .green)
-                toggleChip(title: "危险告警", icon: "bell.badge.fill", isOn: $sim.alertActive, tint: CockpitTheme.danger)
+                toggleChip(title: "夜间模式", icon: "moon.stars.fill", isOn: $controls.isNight, tint: .indigo, activeTextColor: .white)
+                toggleChip(title: "导航卡片", icon: "location.north.fill", isOn: $controls.navOn, tint: CockpitTheme.accent, activeTextColor: .black)
+                toggleChip(title: "音乐播放", icon: "music.note", isOn: $controls.mediaPlaying, tint: CockpitTheme.accent, activeTextColor: .black)
+                toggleChip(title: "音乐小卡", icon: "rectangle.inset.bottomleft.filled", isOn: $controls.mediaCard, tint: CockpitTheme.accent, activeTextColor: .black)
+                toggleChip(title: "模拟来电", icon: "phone.fill", isOn: $controls.incomingCall, tint: .green, activeTextColor: .white)
+                toggleChip(title: "危险告警", icon: "bell.badge.fill", isOn: $controls.alertActive, tint: CockpitTheme.danger, activeTextColor: .white)
             }
 
-            if sim.navOn {
+            if controls.navOn {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("导航转向")
                         .font(.caption.weight(.medium))
@@ -523,9 +571,9 @@ struct CockpitControlDeckCard: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(SimNavTurnPreset.allCases) { t in
-                                let sel = sim.navTurn == t
+                                let sel = controls.navTurn == t
                                 Button {
-                                    sim.navTurn = t
+                                    controls.navTurn = t
                                     sim.requestImmediateRender()
                                 } label: {
                                     Text(t.label)
@@ -547,9 +595,20 @@ struct CockpitControlDeckCard: View {
     private var themeAndInspectPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             if !sim.settings.isEmpty {
-                Text("主题自定义设置")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(CockpitTheme.textSecondary)
+                HStack {
+                    Text("主题自定义设置")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(CockpitTheme.textSecondary)
+                    Spacer()
+                    Button {
+                        sim.resetSettingsToDefault()
+                        Haptics.light()
+                    } label: {
+                        Text("恢复默认")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(CockpitTheme.accent)
+                    }
+                }
                 ForEach(sim.settings) { s in
                     settingRow(s)
                 }
@@ -587,9 +646,29 @@ struct CockpitControlDeckCard: View {
 
             if !sim.logs.isEmpty {
                 Divider().overlay(CockpitTheme.border)
-                Text("主题运行日志 (\(sim.logs.count))")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(CockpitTheme.textSecondary)
+                HStack {
+                    Text("主题运行日志 (\(sim.logs.count))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(CockpitTheme.textSecondary)
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string = sim.logs.joined(separator: "\n")
+                        sim.showToast("已复制运行日志")
+                        Haptics.light()
+                    } label: {
+                        Text("复制")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(CockpitTheme.accent)
+                    }
+                    Button {
+                        sim.clearLogs()
+                        Haptics.light()
+                    } label: {
+                        Text("清空")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(CockpitTheme.textSecondary)
+                    }
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(Array(sim.logs.suffix(12).enumerated()), id: \.offset) { _, log in
                         Text(log)
@@ -678,6 +757,22 @@ struct CockpitControlDeckCard: View {
                     .foregroundStyle(CockpitTheme.textSecondary)
             }
 
+            // Keep screen awake toggle
+            Toggle(isOn: $sim.keepScreenAwake) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("运行时保持屏幕常亮")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(CockpitTheme.textPrimary)
+                    Text("暂停或切回后台时自动恢复系统锁屏")
+                        .font(.caption2)
+                        .foregroundStyle(CockpitTheme.textSecondary)
+                }
+            }
+            .tint(CockpitTheme.accent)
+            .padding(10)
+            .background(CockpitTheme.fieldBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
             // 1-Tap External JIT Enablers (TrollStore / StikDebug) + Refresh
             VStack(alignment: .leading, spacing: 6) {
                 Text("一键启用外部 JIT")
@@ -687,7 +782,11 @@ struct CockpitControlDeckCard: View {
                 HStack(spacing: 8) {
                     Button {
                         if let url = URL(string: "apple-magnifier://enable-jit?bundle-id=com.ninecockpit.nctsimulator") {
-                            openURL(url)
+                            openURL(url) { accepted in
+                                if !accepted {
+                                    sim.showToast("未检测到 TrollStore，请先安装或在巨魔中长按 Open with JIT")
+                                }
+                            }
                         }
                     } label: {
                         Label("TrollStore", systemImage: "wand.and.stars")
@@ -698,7 +797,11 @@ struct CockpitControlDeckCard: View {
 
                     Button {
                         if let url = URL(string: "stikjit://enable-jit?bundle-id=com.ninecockpit.nctsimulator") {
-                            openURL(url)
+                            openURL(url) { accepted in
+                                if !accepted {
+                                    sim.showToast("未检测到 StikDebug，请先在 App Store / 商店安装")
+                                }
+                            }
                         }
                     } label: {
                         Label("StikDebug", systemImage: "ant.fill")
@@ -747,24 +850,43 @@ struct CockpitControlDeckCard: View {
                     Text("\(curVal)\(s.unit)")
                         .font(.system(.caption, design: .monospaced).weight(.semibold))
                         .foregroundStyle(CockpitTheme.accent)
+                } else if s.type == 3 {
+                    Button {
+                        sim.updateSetting(index: s.index, value: curVal + 1)
+                        Haptics.light()
+                    } label: {
+                        Text("触发")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(CockpitTheme.accentButtonText)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(CockpitTheme.accent)
+                            .clipShape(Capsule())
+                    }
                 }
             }
 
-            if s.type == 2 && !s.options.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(Array(s.options.enumerated()), id: \.offset) { optIdx, title in
-                        let selected = Int(curVal) == optIdx
-                        Button {
-                            sim.updateSetting(index: s.index, value: Int32(optIdx))
-                            Haptics.light()
-                        } label: {
-                            Text(title)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(selected ? CockpitTheme.accentButtonText : CockpitTheme.textPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(selected ? CockpitTheme.accent : CockpitTheme.fieldBackground)
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            if (s.type == 2 || s.type == 4) && !s.options.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(s.options.enumerated()), id: \.offset) { optIdx, title in
+                            let selected = Int(curVal) == optIdx
+                            Button {
+                                sim.updateSetting(index: s.index, value: Int32(optIdx))
+                                Haptics.light()
+                            } label: {
+                                Text(title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(selected ? CockpitTheme.accentButtonText : CockpitTheme.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? CockpitTheme.accent : CockpitTheme.card)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(selected ? CockpitTheme.accent : CockpitTheme.border, lineWidth: 1)
+                                    )
+                            }
                         }
                     }
                 }
@@ -790,7 +912,8 @@ struct CockpitControlDeckCard: View {
         valueText: String,
         value: Binding<Double>,
         range: ClosedRange<Double>,
-        step: Double
+        step: Double,
+        overridesDemo: Bool = false
     ) -> some View {
         VStack(spacing: 4) {
             HStack {
@@ -802,19 +925,27 @@ struct CockpitControlDeckCard: View {
                     .font(.system(.caption, design: .monospaced).weight(.bold))
                     .foregroundStyle(CockpitTheme.accent)
             }
-            Slider(value: value, in: range, step: step) { _ in
+            Slider(value: value, in: range, step: step) { editing in
+                if editing && overridesDemo {
+                    controls.activePreset = nil
+                    sim.exitDemoModeForManualControl()
+                }
                 sim.requestImmediateRender()
             }
             .onChange(of: value.wrappedValue) { _ in
+                if overridesDemo {
+                    controls.activePreset = nil
+                }
                 sim.requestImmediateRender()
             }
             .tint(CockpitTheme.accent)
         }
     }
 
-    private func toggleChip(title: String, icon: String, isOn: Binding<Bool>, tint: Color) -> some View {
+    private func toggleChip(title: String, icon: String, isOn: Binding<Bool>, tint: Color, activeTextColor: Color) -> some View {
         Button {
             isOn.wrappedValue.toggle()
+            controls.activePreset = nil
             sim.requestImmediateRender()
             Haptics.light()
         } label: {
@@ -825,7 +956,7 @@ struct CockpitControlDeckCard: View {
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
             }
-            .foregroundStyle(isOn.wrappedValue ? .black : CockpitTheme.textSecondary)
+            .foregroundStyle(isOn.wrappedValue ? activeTextColor : CockpitTheme.textSecondary)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
             .padding(.horizontal, 6)
@@ -845,6 +976,9 @@ struct FullscreenCockpitView: View {
     @EnvironmentObject private var sim: NCTSimulatorViewModel
     @Binding var isPresented: Bool
     @State private var showControls: Bool = true
+    @State private var forceLandscape: Bool = true
+    @State private var shareURL: URL? = nil
+    @State private var showShare: Bool = false
 
     var body: some View {
         ZStack {
@@ -861,11 +995,19 @@ struct FullscreenCockpitView: View {
                             showControls.toggle()
                         }
                     }
+                    .gesture(
+                        DragGesture(minimumDistance: 36, coordinateSpace: .local)
+                            .onEnded { value in
+                                guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                                Haptics.light()
+                                sim.sendRollerScroll(value.translation.width < 0 ? 1 : -1)
+                            }
+                    )
             }
 
             if showControls {
                 VStack {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         FullscreenHUDPill(title: sim.themeDisplayName, stats: sim.hudStats)
 
                         Spacer()
@@ -884,6 +1026,34 @@ struct FullscreenCockpitView: View {
                         }
 
                         Button {
+                            if let url = sim.exportScreenshotURL() {
+                                shareURL = url
+                                showShare = true
+                                Haptics.success()
+                            }
+                        } label: {
+                            Image(systemName: "camera.viewfinder")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(7)
+                                .background(.black.opacity(0.6))
+                                .clipShape(Circle())
+                        }
+
+                        Button {
+                            forceLandscape.toggle()
+                            requestOrientation(forceLandscape ? .landscapeRight : .portrait)
+                            Haptics.light()
+                        } label: {
+                            Image(systemName: "rotate.right")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(7)
+                                .background(.black.opacity(0.6))
+                                .clipShape(Circle())
+                        }
+
+                        Button {
                             isPresented = false
                         } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -895,47 +1065,91 @@ struct FullscreenCockpitView: View {
 
                     Spacer()
 
-                    HStack(spacing: 10) {
-                        Button { sim.sendRollerScroll(-1); Haptics.light() } label: {
-                            Image(systemName: "chevron.up").frame(width: 40, height: 34)
+                    VStack(spacing: 8) {
+                        let visibleTabs = sim.tabs.filter { !$0.hidden }
+                        if visibleTabs.count > 1 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(visibleTabs) { tab in
+                                        let active = (sim.currentPageId == tab.pageId)
+                                        Button {
+                                            sim.selectTab(index: tab.index)
+                                            Haptics.light()
+                                        } label: {
+                                            Text(tab.displayTitle)
+                                                .font(.caption2.weight(active ? .bold : .medium))
+                                                .foregroundStyle(active ? .black : .white)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 4)
+                                                .background(active ? CockpitTheme.accent : .black.opacity(0.55))
+                                                .clipShape(Capsule())
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            }
                         }
-                        Button { sim.sendRollerClick(); Haptics.light() } label: {
-                            Image(systemName: "circle.inset.filled").frame(width: 40, height: 34)
+
+                        HStack(spacing: 10) {
+                            Button { sim.sendRollerScroll(-1); Haptics.light() } label: {
+                                Image(systemName: "chevron.up").frame(width: 40, height: 34)
+                            }
+                            Button { sim.sendRollerClick(); Haptics.light() } label: {
+                                Image(systemName: "circle.inset.filled").frame(width: 40, height: 34)
+                            }
+                            Button { sim.sendRollerScroll(1); Haptics.light() } label: {
+                                Image(systemName: "chevron.down").frame(width: 40, height: 34)
+                            }
+                            Button { sim.sendBackClick(); Haptics.light() } label: {
+                                Image(systemName: "arrow.uturn.backward").frame(width: 40, height: 34)
+                            }
+                            Button {
+                                sim.demoRideEnabled.toggle()
+                                if sim.demoRideEnabled { sim.setRunning(true) }
+                                Haptics.light()
+                            } label: {
+                                Text(sim.demoRideEnabled ? "演示中" : "演示")
+                                    .font(.caption.weight(.bold))
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 34)
+                            }
+                            Button {
+                                sim.setRunning(!sim.isRunning)
+                                Haptics.light()
+                            } label: {
+                                Image(systemName: sim.isRunning ? "pause.fill" : "play.fill")
+                                    .frame(width: 36, height: 34)
+                            }
                         }
-                        Button { sim.sendRollerScroll(1); Haptics.light() } label: {
-                            Image(systemName: "chevron.down").frame(width: 40, height: 34)
-                        }
-                        Button { sim.sendBackClick(); Haptics.light() } label: {
-                            Image(systemName: "arrow.uturn.backward").frame(width: 40, height: 34)
-                        }
-                        Button {
-                            sim.demoRideEnabled.toggle()
-                            if sim.demoRideEnabled { sim.setRunning(true) }
-                            Haptics.light()
-                        } label: {
-                            Text(sim.demoRideEnabled ? "演示中" : "演示")
-                                .font(.caption.weight(.bold))
-                                .padding(.horizontal, 10)
-                                .frame(height: 34)
-                        }
-                        Button {
-                            sim.setRunning(!sim.isRunning)
-                            Haptics.light()
-                        } label: {
-                            Image(systemName: sim.isRunning ? "pause.fill" : "play.fill")
-                                .frame(width: 36, height: 34)
-                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.65))
+                        .clipShape(Capsule())
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.black.opacity(0.65))
-                    .clipShape(Capsule())
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 14)
                 }
                 .transition(.opacity)
             }
         }
+        .statusBarHidden(true)
+        .onAppear {
+            forceLandscape = true
+            requestOrientation(.landscapeRight)
+        }
+        .onDisappear {
+            requestOrientation(.allButUpsideDown)
+        }
+        .sheet(isPresented: $showShare) {
+            if let shareURL {
+                ShareSheetView(items: [shareURL])
+            }
+        }
+    }
+
+    private func requestOrientation(_ mask: UIInterfaceOrientationMask) {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
     }
 }
 
@@ -985,6 +1199,7 @@ final class CockpitMetalHostView: UIView {
     private let usesMetal: Bool
     private weak var presenter: CockpitFramePresenter?
     private let fallbackLayer = CALayer()
+    private var lastBoundsSize: CGSize = .zero
 
     override class var layerClass: AnyClass {
         MTLCreateSystemDefaultDevice() != nil ? CAMetalLayer.self : CALayer.self
@@ -997,9 +1212,7 @@ final class CockpitMetalHostView: UIView {
         backgroundColor = .black
         isOpaque = true
 
-        if usesMetal, let metalLayer = self.layer as? CAMetalLayer {
-            presenter.attachMetal(metalLayer)
-        } else {
+        if !usesMetal {
             fallbackLayer.drawsAsynchronously = false
             layer.addSublayer(fallbackLayer)
             presenter.attach(fallbackLayer)
@@ -1013,18 +1226,24 @@ final class CockpitMetalHostView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil, usesMetal, let ml = layer as? CAMetalLayer {
-            presenter?.attachMetal(ml)
-            presenter?.presentCachedTexture(to: ml)
+        guard usesMetal, let ml = layer as? CAMetalLayer else { return }
+        if window != nil {
+            presenter?.registerMetalLayer(ml)
+        } else {
+            presenter?.unregisterMetalLayer(ml)
         }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         if usesMetal, let ml = layer as? CAMetalLayer {
-            ml.drawableSize = CGSize(width: Int(NCT_SIM_W), height: Int(NCT_SIM_H))
-            if window != nil && bounds.width >= 2 && bounds.height >= 2 {
-                presenter?.presentCachedTexture(to: ml)
+            let targetDrawable = CGSize(width: Int(NCT_SIM_W), height: Int(NCT_SIM_H))
+            if ml.drawableSize != targetDrawable {
+                ml.drawableSize = targetDrawable
+            }
+            if window != nil && bounds.size != lastBoundsSize && bounds.width >= 2 && bounds.height >= 2 {
+                lastBoundsSize = bounds.size
+                presenter?.presentCachedTextureAsync(to: ml)
             }
         } else {
             CATransaction.begin()
@@ -1046,9 +1265,5 @@ struct CockpitLayerView: UIViewRepresentable, Equatable {
         CockpitMetalHostView(presenter: presenter)
     }
 
-    func updateUIView(_ uiView: CockpitMetalHostView, context: Context) {
-        if uiView.layer is CAMetalLayer, let ml = uiView.layer as? CAMetalLayer {
-            presenter.attachMetal(ml)
-        }
-    }
+    func updateUIView(_ uiView: CockpitMetalHostView, context: Context) {}
 }

@@ -22,7 +22,7 @@ struct NCTSimulatorApp: App {
                 }
                 .onChange(of: scenePhase) { phase in
                     if phase == .active {
-                        sim.refreshJITStatus()
+                        sim.handleAppDidBecomeActive()
                     }
                     sim.setViewportActive(phase == .active)
                 }
