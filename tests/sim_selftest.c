@@ -221,9 +221,9 @@ static uint8_t *build_test_nct1(size_t *out_size) {
     ib_u16(&b, 0x2165); /* 0x5C: movs r1, #0x65 */
     ib_u16(&b, 0x54E1); /* 0x5E: strb r1, [r4, r3] */
     ib_u16(&b, 0x21E6); /* 0x60: movs r1, #0xE6 */
-    ib_u16(&b, 0x5569); /* 0x62: strb r1, [r5, r3] */
+    ib_u16(&b, 0x54E9); /* 0x62: strb r1, [r5, r3] */
     ib_u16(&b, 0x21CA); /* 0x64: movs r1, #0xCA */
-    ib_u16(&b, 0x55B1); /* 0x66: strb r1, [r6, r3] */
+    ib_u16(&b, 0x54F1); /* 0x66: strb r1, [r6, r3] */
     ib_u16(&b, 0xE00B); /* 0x68: b y_next (target 0x82: 0x82 - 0x6C = 0x16 -> 11 = 0x0B) */
     ib_u16(&b, 0xBF00); /* 0x6A: nop */
     /* bg_px (0x6C): */
@@ -233,11 +233,11 @@ static uint8_t *build_test_nct1(size_t *out_size) {
     ib_u16(&b, 0x9900); /* 0x72: ldr r1, [sp, #0] (speed_i) */
     ib_u16(&b, 0x19C9); /* 0x74: adds r1, r1, r7 (y + speed_i) */
     ib_u16(&b, 0x0849); /* 0x76: lsrs r1, r1, #1 */
-    ib_u16(&b, 0x5569); /* 0x78: strb r1, [r5, r3] (G) */
+    ib_u16(&b, 0x54E9); /* 0x78: strb r1, [r5, r3] (G) */
     ib_u16(&b, 0x9903); /* 0x7A: ldr r1, [sp, #12] (px) */
     ib_u16(&b, 0x08C9); /* 0x7C: lsrs r1, r1, #3 */
     ib_u16(&b, 0x3128); /* 0x7E: adds r1, #40 */
-    ib_u16(&b, 0x55B1); /* 0x80: strb r1, [r6, r3] (B) */
+    ib_u16(&b, 0x54F1); /* 0x80: strb r1, [r6, r3] (B) */
     /* y_next (0x82): */
     ib_u16(&b, 0x3701); /* 0x82: adds r7, #1 */
     ib_u16(&b, 0xE7DA); /* 0x84: b y_loop (0x3A - 0x88 = -0x4E -> -39 -> 0x7D9? 0x3A - 0x88 = -78 -> -39 = 0x7D9!) */
