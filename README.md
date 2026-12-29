@@ -1,11 +1,24 @@
-# NCT模拟器 (NCTSimulator)
+# NCT模拟器 (NCTSimulator) v1.1.0
 
-纯离线、免 JIT 的 iOS `.nct` 主题模拟器（基于 Unicorn-TCI ARMv7-A Thumb-2 + VFPv4 + NEON 解释执行与原生 `libncg` 加速），支持 iOS 16+、TrollStore 及常规自签安装。
+面向 iOS 16+ / iOS 26 / iOS 27 的独立 `.nct` 座舱主题模拟器，内置 **ARM64 原生 JIT (`UnicornJIT.framework`) + 零 JIT 安全解释器 (`UnicornTCI.framework`) 双引擎** 与全新 **座舱工作台 UI**，完美兼容 TrollStore（巨魔）、StikDebug / SideJITServer 以及常规自签安装（未开 JIT 自动无感降级 TCI，绝不闪退）。
 
 - **Bundle ID**: `com.ninecockpit.nctsimulator`
 - **显示名称**: `NCT模拟器`
-- **核心能力**:
-  - 支持 `NCT1` 开发包 854×480 实时交互预览（自动/流畅/极速/原画画质切换）
-  - 支持 `NCT4` 正式包结构体检（CRC32、装载空间、签发信息、UUID）
-  - 注册 `.nct` 文件关联，支持从「文件」、微信、隔空投送直接打开
-  - 内置主题库与横屏全屏座舱模式
+- **当前版本**: `1.1.0`
+
+## v1.1.0 核心升级
+
+1. **全新座舱工作台 UI (Cockpit Studio)**
+   - **顶部常驻仪表视窗 + 紧凑车把控制条**：竖屏调节车速、功率、灯光与场景开关时，`854×480` 仪表画面与四键车把（上滚 / 确认 / 下滚 / 返回 + 页面胶囊）始终固定在顶部视野内，不再滚出屏幕。
+   - **五栏人体工学控制台**：`骑行`（含一键场景预设：城市巡航 / 狂暴氮气 / 能量回收 / 驻车充电）、`灯光`、`场景`、`主题`（主题自定义设置 + `NCT1`/`NCT4` 包结构体检 + 日志）、`引擎`（实时 JIT 状态诊断、执行引擎切换、画质策略切换、一键唤起 TrollStore / StikDebug 开启 JIT 与热重载）。
+   - **多端自适应布局**：iPhone 横屏自动切换无黑边全屏仪表与轻触显隐 HUD；iPad 横屏采用「左常驻仪表 + 右独立滚动控制台」双栏工作台布局。
+
+2. **原生 ARM64 JIT + 零 JIT 双引擎架构**
+   - 内嵌 `UnicornJIT.framework`（原生 ARM64 TCG JIT 动态翻译）与 `UnicornTCI.framework`（强化版零 JIT 解释器），运行时按需 `dlopen` 动态加载。
+   - 启动时通过 `csops(CS_OPS_STATUS)` 检测 `CS_DEBUGGED` 与 `MAP_JIT` 可用性：**开启 JIT 时自动启用 JIT 并默认切至 60 FPS「原画」满帧渲染；未开启 JIT 时 100% 安全回退至零 JIT 解释器**。
+   - 仅保留安全 `get-task-allow` 签名权限（不含会导致巨魔或常规自签启动即崩溃的受限 PPL 权限），支持巨魔 `Open with JIT` / `apple-magnifier://enable-jit` 及 `StikDebug` / `SideJITServer` / `AltJIT`。
+
+3. **流畅模式画面撕裂与渲染性能修复**
+   - 修复「流畅 / 极速 / 自动」隔行渲染模式下单帧脏条带被提前清零导致的垂直百叶窗撕裂与数字残影问题（改为 `pending_dirty` 累积追踪，仅清除当帧已绘制条带；页面/档位/告警切换帧强制全量刷新）。
+   - 升级为原生 Metal `CAMetalLayer` + `MTLBlitCommandEncoder` 硬件合成管线（带 4 槽 `BGRX` 零拷贝回退），彻底消除真机掉帧、闪烁与图层缓存残留。
+   - 修正原生 `libncg` HLE 加速中 `alpha == 255` 微透偏差与长文本空格字形槽位占用问题。
