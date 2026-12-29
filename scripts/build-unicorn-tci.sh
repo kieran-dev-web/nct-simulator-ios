@@ -131,7 +131,7 @@ old_softmmu = """#ifdef CONFIG_SOFTMMU
 #else"""
 
 new_softmmu = """#ifdef CONFIG_SOFTMMU
-static inline uint8_t tci_fast_ldub(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
+static inline uint8_t tci_fast_ldub(CPUArchState *env, struct uc_struct *uc, target_ulong addr, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
     if (likely(no_hooks)) {
         CPUTLBEntry *e = tlb_entry(env, get_mmuidx(oi), addr);
         if (likely(e->addr_read == (addr & TARGET_PAGE_MASK))) {
@@ -140,7 +140,7 @@ static inline uint8_t tci_fast_ldub(CPUArchState *env, target_ulong addr, TCGMem
     }
     return helper_ret_ldub_mmu(env, addr, oi, retaddr);
 }
-static inline uint16_t tci_fast_lduw(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
+static inline uint16_t tci_fast_lduw(CPUArchState *env, struct uc_struct *uc, target_ulong addr, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
     if (likely(no_hooks)) {
         unsigned a_bits = get_alignment_bits(get_memop(oi));
         if (likely((addr & ((1u << a_bits) - 1u)) == 0 && ((addr & ~TARGET_PAGE_MASK) + 2u) <= TARGET_PAGE_SIZE)) {
@@ -152,7 +152,7 @@ static inline uint16_t tci_fast_lduw(CPUArchState *env, target_ulong addr, TCGMe
     }
     return helper_le_lduw_mmu(env, addr, oi, retaddr);
 }
-static inline uint32_t tci_fast_ldul(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
+static inline uint32_t tci_fast_ldul(CPUArchState *env, struct uc_struct *uc, target_ulong addr, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
     if (likely(no_hooks)) {
         unsigned a_bits = get_alignment_bits(get_memop(oi));
         if (likely((addr & ((1u << a_bits) - 1u)) == 0 && ((addr & ~TARGET_PAGE_MASK) + 4u) <= TARGET_PAGE_SIZE)) {
@@ -164,7 +164,7 @@ static inline uint32_t tci_fast_ldul(CPUArchState *env, target_ulong addr, TCGMe
     }
     return helper_le_ldul_mmu(env, addr, oi, retaddr);
 }
-static inline uint64_t tci_fast_ldq(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
+static inline uint64_t tci_fast_ldq(CPUArchState *env, struct uc_struct *uc, target_ulong addr, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
     if (likely(no_hooks)) {
         unsigned a_bits = get_alignment_bits(get_memop(oi));
         if (likely((addr & ((1u << a_bits) - 1u)) == 0 && ((addr & ~TARGET_PAGE_MASK) + 8u) <= TARGET_PAGE_SIZE)) {
@@ -176,7 +176,7 @@ static inline uint64_t tci_fast_ldq(CPUArchState *env, target_ulong addr, TCGMem
     }
     return helper_le_ldq_mmu(env, addr, oi, retaddr);
 }
-static inline void tci_fast_stb(CPUArchState *env, target_ulong addr, uint8_t val, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
+static inline void tci_fast_stb(CPUArchState *env, struct uc_struct *uc, target_ulong addr, uint8_t val, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
     if (likely(no_hooks)) {
         CPUTLBEntry *e = tlb_entry(env, get_mmuidx(oi), addr);
         if (likely(tlb_addr_write(e) == (addr & TARGET_PAGE_MASK))) {
@@ -186,7 +186,7 @@ static inline void tci_fast_stb(CPUArchState *env, target_ulong addr, uint8_t va
     }
     helper_ret_stb_mmu(env, addr, val, oi, retaddr);
 }
-static inline void tci_fast_stw(CPUArchState *env, target_ulong addr, uint16_t val, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
+static inline void tci_fast_stw(CPUArchState *env, struct uc_struct *uc, target_ulong addr, uint16_t val, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
     if (likely(no_hooks)) {
         unsigned a_bits = get_alignment_bits(get_memop(oi));
         if (likely((addr & ((1u << a_bits) - 1u)) == 0 && ((addr & ~TARGET_PAGE_MASK) + 2u) <= TARGET_PAGE_SIZE)) {
@@ -199,7 +199,7 @@ static inline void tci_fast_stw(CPUArchState *env, target_ulong addr, uint16_t v
     }
     helper_le_stw_mmu(env, addr, val, oi, retaddr);
 }
-static inline void tci_fast_stl(CPUArchState *env, target_ulong addr, uint32_t val, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
+static inline void tci_fast_stl(CPUArchState *env, struct uc_struct *uc, target_ulong addr, uint32_t val, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
     if (likely(no_hooks)) {
         unsigned a_bits = get_alignment_bits(get_memop(oi));
         if (likely((addr & ((1u << a_bits) - 1u)) == 0 && ((addr & ~TARGET_PAGE_MASK) + 4u) <= TARGET_PAGE_SIZE)) {
@@ -212,7 +212,7 @@ static inline void tci_fast_stl(CPUArchState *env, target_ulong addr, uint32_t v
     }
     helper_le_stl_mmu(env, addr, val, oi, retaddr);
 }
-static inline void tci_fast_stq(CPUArchState *env, target_ulong addr, uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
+static inline void tci_fast_stq(CPUArchState *env, struct uc_struct *uc, target_ulong addr, uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr, bool no_hooks) {
     if (likely(no_hooks)) {
         unsigned a_bits = get_alignment_bits(get_memop(oi));
         if (likely((addr & ((1u << a_bits) - 1u)) == 0 && ((addr & ~TARGET_PAGE_MASK) + 8u) <= TARGET_PAGE_SIZE)) {
@@ -225,20 +225,20 @@ static inline void tci_fast_stq(CPUArchState *env, target_ulong addr, uint64_t v
     }
     helper_le_stq_mmu(env, addr, val, oi, retaddr);
 }
-# define qemu_ld_ub      tci_fast_ldub(env, taddr, oi, (uintptr_t)tb_ptr, tci_no_rd_hooks)
-# define qemu_ld_leuw    tci_fast_lduw(env, taddr, oi, (uintptr_t)tb_ptr, tci_no_rd_hooks)
-# define qemu_ld_leul    tci_fast_ldul(env, taddr, oi, (uintptr_t)tb_ptr, tci_no_rd_hooks)
-# define qemu_ld_leq     tci_fast_ldq(env, taddr, oi, (uintptr_t)tb_ptr, tci_no_rd_hooks)
+# define qemu_ld_ub      tci_fast_ldub(env, tci_uc, taddr, oi, (uintptr_t)tb_ptr, tci_no_rd_hooks)
+# define qemu_ld_leuw    tci_fast_lduw(env, tci_uc, taddr, oi, (uintptr_t)tb_ptr, tci_no_rd_hooks)
+# define qemu_ld_leul    tci_fast_ldul(env, tci_uc, taddr, oi, (uintptr_t)tb_ptr, tci_no_rd_hooks)
+# define qemu_ld_leq     tci_fast_ldq(env, tci_uc, taddr, oi, (uintptr_t)tb_ptr, tci_no_rd_hooks)
 # define qemu_ld_beuw \\
     helper_be_lduw_mmu(env, taddr, oi, (uintptr_t)tb_ptr)
 # define qemu_ld_beul \\
     helper_be_ldul_mmu(env, taddr, oi, (uintptr_t)tb_ptr)
 # define qemu_ld_beq \\
     helper_be_ldq_mmu(env, taddr, oi, (uintptr_t)tb_ptr)
-# define qemu_st_b(X)    tci_fast_stb(env, taddr, (uint8_t)(X), oi, (uintptr_t)tb_ptr, tci_no_wr_hooks)
-# define qemu_st_lew(X)  tci_fast_stw(env, taddr, (uint16_t)(X), oi, (uintptr_t)tb_ptr, tci_no_wr_hooks)
-# define qemu_st_lel(X)  tci_fast_stl(env, taddr, (uint32_t)(X), oi, (uintptr_t)tb_ptr, tci_no_wr_hooks)
-# define qemu_st_leq(X)  tci_fast_stq(env, taddr, (uint64_t)(X), oi, (uintptr_t)tb_ptr, tci_no_wr_hooks)
+# define qemu_st_b(X)    tci_fast_stb(env, tci_uc, taddr, (uint8_t)(X), oi, (uintptr_t)tb_ptr, tci_no_wr_hooks)
+# define qemu_st_lew(X)  tci_fast_stw(env, tci_uc, taddr, (uint16_t)(X), oi, (uintptr_t)tb_ptr, tci_no_wr_hooks)
+# define qemu_st_lel(X)  tci_fast_stl(env, tci_uc, taddr, (uint32_t)(X), oi, (uintptr_t)tb_ptr, tci_no_wr_hooks)
+# define qemu_st_leq(X)  tci_fast_stq(env, tci_uc, taddr, (uint64_t)(X), oi, (uintptr_t)tb_ptr, tci_no_wr_hooks)
 # define qemu_st_bew(X) \\
     helper_be_stw_mmu(env, taddr, X, oi, (uintptr_t)tb_ptr)
 # define qemu_st_bel(X) \\
@@ -311,7 +311,7 @@ dispatch_block = (
     "    struct uc_struct * const tci_uc = env->uc;\n"
     "    const bool tci_no_rd_hooks = !HOOK_EXISTS(tci_uc, UC_HOOK_MEM_READ) && !HOOK_EXISTS(tci_uc, UC_HOOK_MEM_READ_AFTER);\n"
     "    const bool tci_no_wr_hooks = !HOOK_EXISTS(tci_uc, UC_HOOK_MEM_WRITE);\n"
-    "    (void)tci_no_rd_hooks; (void)tci_no_wr_hooks;\n"
+    "    (void)tci_uc; (void)tci_no_rd_hooks; (void)tci_no_wr_hooks;\n"
     "    TCGOpcode opc;\n"
     + "".join(decl_lines)
     + "#if defined(GETPC)\n"
