@@ -1,12 +1,12 @@
-# NCT模拟器 (NCTSimulator) v1.1.0
+# NCT模拟器 (NCTSimulator) v1.1.1
 
 面向 iOS 16+ / iOS 26 / iOS 27 的独立 `.nct` 座舱主题模拟器，内置 **ARM64 原生 JIT (`UnicornJIT.framework`) + 零 JIT 安全解释器 (`UnicornTCI.framework`) 双引擎** 与全新 **座舱工作台 UI**，完美兼容 TrollStore（巨魔）、StikDebug / SideJITServer 以及常规自签安装（未开 JIT 自动无感降级 TCI，绝不闪退）。
 
 - **Bundle ID**: `com.ninecockpit.nctsimulator`
 - **显示名称**: `NCT模拟器`
-- **当前版本**: `1.1.0`
+- **当前版本**: `1.1.1`
 
-## v1.1.0 核心升级
+## v1.1.1 实测加固与核心能力
 
 1. **全新座舱工作台 UI (Cockpit Studio)**
    - **顶部常驻仪表视窗 + 紧凑车把控制条**：竖屏调节车速、功率、灯光与场景开关时，`854×480` 仪表画面与四键车把（上滚 / 确认 / 下滚 / 返回 + 页面胶囊）始终固定在顶部视野内，不再滚出屏幕。
