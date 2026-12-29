@@ -25,7 +25,7 @@ jobs:
         run: echo "Hosted runner OK: $(uname -a)"
 
   build-ipa:
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-26-intel' }}
 
     steps:
       - name: Checkout repository
