@@ -834,22 +834,23 @@ static void hle_mask_common(
         }
         if (!col_px) continue;
 
-        size_t base = (size_t)row * NCG_H;
-        const uint8_t *src_col = col_px - y;
+        size_t base = (size_t)row * NCG_H + (size_t)cy0;
+        const uint8_t *src_col = col_px + (cy0 - y);
+        int span = cy1 - cy0;
         if (is_glow) {
-            for (int py = cy0; py < cy1; py++) {
-                uint8_t mv = src_col[py];
+            for (int k = 0; k < span; k++) {
+                uint8_t mv = src_col[k];
                 if (mv == 0) continue;
                 int eff = (a_gain == 256) ? (int)mv : (((int)mv * a_gain) >> 8);
                 if (eff > 0) {
-                    glow_pixel(sr, sg, sb, (int)(base + (size_t)py), c, eff);
+                    glow_pixel(sr, sg, sb, (int)(base + (size_t)k), c, eff);
                 }
             }
         } else if (a_gain >= 256) {
-            for (int py = cy0; py < cy1; py++) {
-                uint8_t mv = src_col[py];
+            for (int k = 0; k < span; k++) {
+                uint8_t mv = src_col[k];
                 if (mv == 0) continue;
-                size_t idx = base + (size_t)py;
+                size_t idx = base + (size_t)k;
                 if (mv == 255) {
                     sr[idx] = c.r; sg[idx] = c.g; sb[idx] = c.b;
                 } else {
@@ -861,12 +862,12 @@ static void hle_mask_common(
                 }
             }
         } else {
-            for (int py = cy0; py < cy1; py++) {
-                uint8_t mv = src_col[py];
+            for (int k = 0; k < span; k++) {
+                uint8_t mv = src_col[k];
                 if (mv == 0) continue;
                 int eff = ((int)mv * a_gain) >> 8;
                 if (eff <= 0) continue;
-                size_t idx = base + (size_t)py;
+                size_t idx = base + (size_t)k;
                 int inv = 256 - eff;
                 sr[idx] = (uint8_t)((sr[idx] * inv + c.r * eff) >> 8);
                 sg[idx] = (uint8_t)((sg[idx] * inv + c.g * eff) >> 8);

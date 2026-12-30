@@ -503,31 +503,26 @@ static uint8_t *build_hle_test_nct1(size_t *out_size) {
     memcpy(b.buf + b.len, z8_bytes, sizeof(z8_bytes));
     b.len += sizeof(z8_bytes);
 
-    /* ncg_g_text_t (300 bytes) */
+    /* ncg_g_text_t (exact ABI layout, 396 bytes) */
     ib_align4(&b);
     uint32_t text_off = (uint32_t)b.len;
-    uint32_t text_start = text_off;
-    ib_ensure(&b, 300);
-    memset(b.buf + b.len, 0, 300);
-    b.len += 300;
-    /* m[0]: px, w=8, h=16, fmt=1 */
-    b.buf[text_start + 0] = (uint8_t)(z8_off & 0xFFu);
-    b.buf[text_start + 1] = (uint8_t)((z8_off >> 8) & 0xFFu);
-    b.buf[text_start + 2] = (uint8_t)((z8_off >> 16) & 0xFFu);
-    b.buf[text_start + 3] = (uint8_t)((z8_off >> 24) & 0xFFu);
-    ib_reloc(&b, text_start + 0);
-    b.buf[text_start + 4] = 8; b.buf[text_start + 5] = 0;   /* w = 8 */
-    b.buf[text_start + 6] = 16; b.buf[text_start + 7] = 0;  /* h = 16 */
-    b.buf[text_start + 8] = 1; b.buf[text_start + 9] = 0;   /* fmt = 1 (Z8) */
-    /* x[0] at +192 = 320, y[0] at +240 = 100 */
-    b.buf[text_start + 192] = (uint8_t)(320 & 0xFF); b.buf[text_start + 193] = (uint8_t)(320 >> 8);
-    b.buf[text_start + 240] = 100; b.buf[text_start + 241] = 0;
-    /* count=1, x0=320, x1=328, y0=100, y1=116 at +288..+297 */
-    b.buf[text_start + 288] = 1;
-    b.buf[text_start + 290] = (uint8_t)(320 & 0xFF); b.buf[text_start + 291] = (uint8_t)(320 >> 8);
-    b.buf[text_start + 292] = (uint8_t)(328 & 0xFF); b.buf[text_start + 293] = (uint8_t)(328 >> 8);
-    b.buf[text_start + 294] = 100;
-    b.buf[text_start + 296] = 116;
+    ncg_g_text_t txt;
+    memset(&txt, 0, sizeof(txt));
+    txt.m[0].px = z8_off;
+    txt.m[0].w = 8;
+    txt.m[0].h = 16;
+    txt.m[0].fmt = 1;
+    txt.x[0] = 320;
+    txt.y[0] = 100;
+    txt.count = 1;
+    txt.x0 = 320;
+    txt.x1 = 328;
+    txt.y0 = 100;
+    txt.y1 = 116;
+    ib_ensure(&b, sizeof(txt));
+    memcpy(b.buf + b.len, &txt, sizeof(txt));
+    b.len += sizeof(txt);
+    ib_reloc(&b, text_off + (uint32_t)offsetof(ncg_g_text_t, m[0].px));
 
     /* Float + color constant table (4-byte aligned) */
     ib_align4(&b);
