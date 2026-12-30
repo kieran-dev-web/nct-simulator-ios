@@ -452,7 +452,7 @@ static uint8_t *build_hle_test_nct1(size_t *out_size) {
     /* update(r0=frame, r1=dirty) -> mark all 107 strips dirty */
     ib_align4(&b);
     uint32_t upd_off = (uint32_t)b.len;
-    ib_u16(&b, 0x4A03); /* ldr r2, [pc, #12] -> Align4(0x04)=0x04 + 12 = 0x10 */
+    ib_u16(&b, 0x4A04); /* ldr r2, [pc, #16] -> Align4(0x04)=0x04 + 16 = 0x14 */
     ib_u16(&b, 0x2300); /* movs r3, #0 */
     ib_u16(&b, 0x2B6B); /* cmp r3, #107 */
     ib_u16(&b, 0xDA03); /* bge +6 -> 0x0E */
@@ -557,7 +557,7 @@ static uint8_t *build_hle_test_nct1(size_t *out_size) {
     /* loop_clr: */
     uint32_t clr_loop = (uint32_t)b.len;
     ib_u16(&b, 0x4288); /* cmp r0, r1 */
-    ib_u16(&b, 0xDA06); /* bge after_clr (+12 bytes) */
+    ib_u16(&b, 0xDA07); /* bge after_clr (+14 bytes -> clr_loop + 20) */
     ib_u16(&b, 0x220A); /* movs r2, #10 */
     ib_u16(&b, 0x5422); /* strb r2, [r4, r0] */
     ib_u16(&b, 0x2214); /* movs r2, #20 */
