@@ -424,7 +424,7 @@ final class CockpitFramePresenter: @unchecked Sendable {
         init(_ value: T) { self.value = value }
     }
 
-    private let metalQueue = DispatchQueue(label: "com.ninecockpit.nctsimulator.metal", qos: .utility)
+    private let metalQueue = DispatchQueue(label: "com.ninecockpit.nctsimulator.metal", qos: .userInitiated)
     private let inflightSem = DispatchSemaphore(value: 2)
     private let layerLock = NSLock()
     private let gpuLock = NSLock()
@@ -434,16 +434,18 @@ final class CockpitFramePresenter: @unchecked Sendable {
 
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
-    private let stagingTexture: MTLTexture?
+    private let stagingTextures: [MTLTexture]
     let isMetalReady: Bool
 
+    private var nextUploadSlot: Int = 0
+    private var lastUploadedSlot: Int = 0
     private var hasUploadedTexture: Bool = false
     private var latestCGImage: CGImage? = nil
 
     init() {
         let dev = MTLCreateSystemDefaultDevice()
         let queue = dev?.makeCommandQueue()
-        let tex: MTLTexture?
+        var textures: [MTLTexture] = []
         if let dev {
             let desc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm,
@@ -453,14 +455,16 @@ final class CockpitFramePresenter: @unchecked Sendable {
             )
             desc.usage = [.shaderRead]
             desc.storageMode = .shared
-            tex = dev.makeTexture(descriptor: desc)
-        } else {
-            tex = nil
+            for _ in 0..<2 {
+                if let tex = dev.makeTexture(descriptor: desc) {
+                    textures.append(tex)
+                }
+            }
         }
         self.device = dev
         self.commandQueue = queue
-        self.stagingTexture = tex
-        self.isMetalReady = (dev != nil && queue != nil && tex != nil)
+        self.stagingTextures = textures
+        self.isMetalReady = (dev != nil && queue != nil && textures.count == 2)
     }
 
     func registerMetalLayer(_ layer: CAMetalLayer) {
@@ -493,15 +497,16 @@ final class CockpitFramePresenter: @unchecked Sendable {
     }
 
     func presentCachedTextureAsync(to layer: CAMetalLayer) {
-        guard isMetalReady else { return }
+        guard isMetalReady, stagingTextures.count == 2 else { return }
         metalQueue.async { [weak self, weak layer] in
             guard let self, let layer else { return }
             self.gpuLock.lock()
             let ready = self.hasUploadedTexture
-            if ready {
-                self.blitStagingTexture(to: layer)
-            }
+            let slot = self.lastUploadedSlot
             self.gpuLock.unlock()
+            guard ready, slot < self.stagingTextures.count else { return }
+            guard self.inflightSem.wait(timeout: .now() + .milliseconds(16)) == .success else { return }
+            self.blitTexture(self.stagingTextures[slot], to: layer, ownsSemaphorePermit: true)
         }
     }
 
@@ -530,21 +535,33 @@ final class CockpitFramePresenter: @unchecked Sendable {
     }
 
     func presentFromBackground(bufferPtr: UnsafeRawPointer, bytesPerRow: Int, cgImageFallback: CGImage?) {
-        if isMetalReady, let tex = stagingTexture {
-            gpuLock.lock()
+        if isMetalReady, stagingTextures.count == 2 {
+            // Non-blocking backpressure: if 2 GPU frames are already in flight, drop this upload instead of stalling!
+            guard inflightSem.wait(timeout: .now()) == .success else { return }
+            let slot = nextUploadSlot
+            nextUploadSlot = 1 - nextUploadSlot
+            let tex = stagingTextures[slot]
             let region = MTLRegionMake2D(0, 0, Int(NCT_SIM_W), Int(NCT_SIM_H))
             tex.replace(region: region, mipmapLevel: 0, withBytes: bufferPtr, bytesPerRow: bytesPerRow)
+
+            gpuLock.lock()
+            lastUploadedSlot = slot
             hasUploadedTexture = true
-
-            layerLock.lock()
-            metalLayers.removeAll { $0.value == nil }
-            let targets = metalLayers.compactMap { $0.value }
-            layerLock.unlock()
-
-            for layer in targets {
-                blitStagingTexture(to: layer)
-            }
             gpuLock.unlock()
+
+            metalQueue.async { [weak self] in
+                guard let self else { return }
+                self.layerLock.lock()
+                self.metalLayers.removeAll { $0.value == nil }
+                let target = self.metalLayers.last?.value
+                self.layerLock.unlock()
+
+                if let target {
+                    self.blitTexture(tex, to: target, ownsSemaphorePermit: true)
+                } else {
+                    self.inflightSem.signal()
+                }
+            }
         }
 
         if let cgImageFallback {
@@ -567,17 +584,17 @@ final class CockpitFramePresenter: @unchecked Sendable {
         }
     }
 
-    private func blitStagingTexture(to layer: CAMetalLayer) {
-        guard let queue = commandQueue, let tex = stagingTexture else { return }
-        guard layer.superlayer != nil, layer.bounds.width >= 2, layer.bounds.height >= 2 else {
-            return
-        }
-        // Non-blocking backpressure: if 2 GPU frames are already in flight, drop this blit instead of stalling UIKit!
-        guard inflightSem.wait(timeout: .now()) == .success else { return }
-        guard let drawable = layer.nextDrawable(),
+    private func blitTexture(_ tex: MTLTexture, to layer: CAMetalLayer, ownsSemaphorePermit: Bool) {
+        guard let queue = commandQueue,
+              layer.superlayer != nil,
+              layer.bounds.width >= 2,
+              layer.bounds.height >= 2,
+              let drawable = layer.nextDrawable(),
               let cmd = queue.makeCommandBuffer(),
               let blit = cmd.makeBlitCommandEncoder() else {
-            inflightSem.signal()
+            if ownsSemaphorePermit {
+                inflightSem.signal()
+            }
             return
         }
         let w = min(tex.width, drawable.texture.width)
@@ -594,8 +611,10 @@ final class CockpitFramePresenter: @unchecked Sendable {
             destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
         )
         blit.endEncoding()
-        cmd.addCompletedHandler { [weak self] _ in
-            self?.inflightSem.signal()
+        if ownsSemaphorePermit {
+            cmd.addCompletedHandler { [weak self] _ in
+                self?.inflightSem.signal()
+            }
         }
         cmd.present(drawable)
         cmd.commit()
@@ -607,11 +626,13 @@ final class CockpitFramePresenter: @unchecked Sendable {
         let rowBytes = w * 4
         let total = rowBytes * h
 
-        if isMetalReady, let tex = stagingTexture {
+        if isMetalReady, stagingTextures.count == 2 {
             gpuLock.lock()
             let ready = hasUploadedTexture
+            let slot = lastUploadedSlot
             var data = Data(count: total)
-            if ready {
+            if ready && slot < stagingTextures.count {
+                let tex = stagingTextures[slot]
                 data.withUnsafeMutableBytes { raw in
                     if let base = raw.baseAddress {
                         tex.getBytes(base, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
@@ -682,7 +703,7 @@ private struct SimInputSnapshot {
 
 /// Non-isolated owner for the native C `NCTSimContext` so `deinit` is strictly Swift-concurrency safe.
 private final class SimRuntimeHolder {
-    let queue = DispatchQueue(label: "com.ninecockpit.nctsimulator", qos: .utility)
+    let queue = DispatchQueue(label: "com.ninecockpit.nctsimulator", qos: .default)
     var ctx: OpaquePointer? = nil
     var bridge: SimCallbackBridge? = nil
     let frameByteCount = Int(NCT_SIM_W * NCT_SIM_H * 4)
@@ -1299,8 +1320,8 @@ final class NCTSimulatorViewModel: ObservableObject {
             }
         }
 
-        // Leave performance cores for UIKit 120Hz scrolling when running TCI (JIT overrides to 1 worker in C).
-        let workers = Int32(min(2, max(1, ProcessInfo.processInfo.activeProcessorCount / 3)))
+        // Use 3 workers on 6-core iPhones (2 P-cores + 1 E-core) while leaving 3 cores + higher UIKit priority.
+        let workers = Int32(min(3, max(2, ProcessInfo.processInfo.activeProcessorCount - 2)))
         let initialQuality = Int32(qualityMode.rawValue)
         let requestedEngine = Int32(engineMode.rawValue)
         let autoPickedQuality = !userPickedQuality
@@ -1614,7 +1635,7 @@ final class NCTSimulatorViewModel: ObservableObject {
         holder.lastDemoTick = CACurrentMediaTime()
 
         let timer = DispatchSource.makeTimerSource(queue: holder.queue)
-        timer.schedule(deadline: .now(), repeating: .microseconds(16667), leeway: .milliseconds(2))
+        timer.schedule(deadline: .now(), repeating: .microseconds(16667), leeway: .milliseconds(1))
         timer.setEventHandler { [weak self] in
             self?.runPipelinedFrame(generation: gen)
         }
@@ -1697,12 +1718,14 @@ final class NCTSimulatorViewModel: ObservableObject {
 
         if let rendered {
             let totalElapsed = CACurrentMediaTime() - frameStart
-            // Upload & blit Metal off the Main Thread completely!
-            framePresenter.presentFromBackground(
-                bufferPtr: rendered.bufferPtr,
-                bytesPerRow: Int(NCT_SIM_W) * 4,
-                cgImageFallback: rendered.cgImageFallback
-            )
+            // Upload & blit Metal off the Main Thread completely (skip static frames with 0 dirty strips)
+            if stats.dirty_strips > 0 || !holder.bgHasEmittedFrame || snap.forceFull {
+                framePresenter.presentFromBackground(
+                    bufferPtr: rendered.bufferPtr,
+                    bytesPerRow: Int(NCT_SIM_W) * 4,
+                    cgImageFallback: rendered.cgImageFallback
+                )
+            }
 
             // Throttle Main Thread HUD/page updates to ~2 Hz (or discrete page/focus change)
             let doneTick = CACurrentMediaTime()
@@ -1754,12 +1777,6 @@ final class NCTSimulatorViewModel: ObservableObject {
                         if self.activeTabIndex != Int(capturedStats.active_tab_index) { self.activeTabIndex = Int(capturedStats.active_tab_index) }
                     }
                 }
-            }
-
-            // Yield CPU breathing room to UIKit/gestures when TCI frames take >15ms (JIT frames ~1-3ms never sleep)
-            if totalElapsed > 0.015 {
-                let yieldUs = useconds_t(min(12_000, max(4_000, Int(totalElapsed * 300_000))))
-                usleep(yieldUs)
             }
         } else if stats.had_error {
             let errText = Self.cString(stats.error_message)

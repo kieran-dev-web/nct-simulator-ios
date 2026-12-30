@@ -293,6 +293,36 @@ static void *guest_to_host(const NCTSimContext *ctx, const WorkerVM *worker, uin
     return NULL;
 }
 
+static void *guest_to_host_avail(const NCTSimContext *ctx, const WorkerVM *worker, uint32_t addr, size_t *out_avail) {
+    if (addr == 0) return NULL;
+    if (addr >= GUEST_SEG1_BASE && addr < GUEST_SEG1_BASE + GUEST_SEG1_SIZE) {
+        size_t off = addr - GUEST_SEG1_BASE;
+        if (out_avail) *out_avail = GUEST_SEG1_SIZE - off;
+        return ctx->seg1_mem + off;
+    } else if (addr >= GUEST_SEG2_BASE && addr < GUEST_SEG2_BASE + GUEST_SEG2_SIZE) {
+        size_t off = addr - GUEST_SEG2_BASE;
+        if (out_avail) *out_avail = GUEST_SEG2_SIZE - off;
+        return ctx->seg2_mem + off;
+    } else if (addr >= GUEST_FAST_BASE && addr < GUEST_FAST_BASE + GUEST_FAST_SIZE) {
+        size_t off = addr - GUEST_FAST_BASE;
+        if (out_avail) *out_avail = GUEST_FAST_SIZE - off;
+        return ctx->fast_mem + off;
+    } else if (addr >= GUEST_MODEL_BASE && addr < GUEST_MODEL_BASE + GUEST_MODEL_SIZE) {
+        size_t off = addr - GUEST_MODEL_BASE;
+        if (out_avail) *out_avail = GUEST_MODEL_SIZE - off;
+        return ((uint8_t *)ctx->model_mem) + off;
+    } else if (worker && addr >= GUEST_STRIP_BASE && addr < GUEST_STRIP_BASE + GUEST_STRIP_SIZE) {
+        size_t off = addr - GUEST_STRIP_BASE;
+        if (out_avail) *out_avail = GUEST_STRIP_SIZE - off;
+        return ((uint8_t *)worker->strip_mem) + off;
+    } else if (worker && addr >= GUEST_STACK_BASE && addr < GUEST_STACK_BASE + GUEST_STACK_SIZE) {
+        size_t off = addr - GUEST_STACK_BASE;
+        if (out_avail) *out_avail = GUEST_STACK_SIZE - off;
+        return worker->stack_mem + off;
+    }
+    return NULL;
+}
+
 static void copy_guest_cstr(const NCTSimContext *ctx, const WorkerVM *worker, uint32_t addr, char *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return;
     dst[0] = '\0';
@@ -672,6 +702,41 @@ static const uint8_t *hle_decode_a8_col(
     return NULL;
 }
 
+static const uint8_t *hle_decode_z8_seq(
+    const uint8_t **io_p,
+    const uint8_t *z8_end,
+    int h,
+    uint8_t *scratch_col,
+    bool write_out
+) {
+    const uint8_t *p = *io_p;
+    int y = 0;
+    while (y < h) {
+        if (p >= z8_end) return NULL;
+        uint8_t tok = *p++;
+        if (tok < 0x80u) {
+            int cnt = (int)tok + 1;
+            if (y + cnt > h) cnt = h - y;
+            if (write_out) memset(scratch_col + y, 0, (size_t)cnt);
+            y += cnt;
+        } else if (tok < 0xC0u) {
+            int cnt = (int)(tok - 0x80u) + 1;
+            if (y + cnt > h) cnt = h - y;
+            if (write_out) memset(scratch_col + y, 255, (size_t)cnt);
+            y += cnt;
+        } else {
+            int cnt = (int)(tok - 0xC0u) + 1;
+            if ((size_t)(z8_end - p) < (size_t)cnt) return NULL;
+            int copy_n = (y + cnt > h) ? (h - y) : cnt;
+            if (write_out) memcpy(scratch_col + y, p, (size_t)copy_n);
+            p += cnt;
+            y += copy_n;
+        }
+    }
+    *io_p = p;
+    return scratch_col;
+}
+
 static void hle_mask_common(
     const NCTSimContext *ctx,
     const WorkerVM *worker,
@@ -711,32 +776,117 @@ static void hle_mask_common(
     int a_gain = alpha >= 255 ? 256 : alpha;
     uint8_t col_buf[480];
 
+    const uint8_t *z8_base = NULL;
+    const uint8_t *z8_end = NULL;
+    const uint8_t *z8_p = NULL;
+    int z8_anchor = -1;
+    int z8_next_col = -1;
+    if (m->fmt == 1) {
+        if (m->h > 480) return;
+        int num_anchors = (m->w + 7) >> 3;
+        size_t avail = 0;
+        z8_base = (const uint8_t *)guest_to_host_avail(ctx, worker, m->px, &avail);
+        if (!z8_base || avail < (size_t)num_anchors * 2u + 1u) return;
+        z8_end = z8_base + avail;
+    }
+
     for (int px = cx0; px < cx1; px++) {
         int row = s->x0 - px;
         int col = px - x;
-        const uint8_t *col_px = hle_decode_a8_col(ctx, worker, m, col, col_buf);
-        if (!col_px) continue;
-        size_t base = (size_t)row * NCG_H;
-        for (int py = cy0; py < cy1; py++) {
-            uint8_t mv = col_px[py - y];
-            if (mv == 0) continue;
-            int eff = (a_gain == 256) ? (int)mv : (((int)mv * a_gain) >> 8);
-            if (eff <= 0) continue;
-            size_t idx = base + (size_t)py;
-            if (is_glow) {
-                glow_pixel(sr, sg, sb, (int)idx, c, eff);
+        const uint8_t *col_px = NULL;
+        if (m->fmt == 1) {
+            int anchor = col >> 3;
+            if (anchor == z8_anchor && col == z8_next_col && z8_p != NULL) {
+                col_px = hle_decode_z8_seq(&z8_p, z8_end, m->h, col_buf, true);
+                z8_next_col = col_px ? (col + 1) : -1;
             } else {
-                if (mv == 255 && a_gain >= 256) {
+                uint16_t off = read_u16_le(z8_base + anchor * 2);
+                if (off >= (size_t)(z8_end - z8_base)) {
+                    z8_anchor = -1;
+                    z8_next_col = -1;
+                    z8_p = NULL;
+                    continue;
+                }
+                const uint8_t *p = z8_base + off;
+                int skip_cols = col & 7;
+                bool ok = true;
+                for (int sc = 0; sc < skip_cols; sc++) {
+                    if (!hle_decode_z8_seq(&p, z8_end, m->h, col_buf, false)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    col_px = hle_decode_z8_seq(&p, z8_end, m->h, col_buf, true);
+                }
+                if (col_px) {
+                    z8_anchor = anchor;
+                    z8_next_col = col + 1;
+                    z8_p = p;
+                } else {
+                    z8_anchor = -1;
+                    z8_next_col = -1;
+                    z8_p = NULL;
+                }
+            }
+        } else {
+            col_px = hle_decode_a8_col(ctx, worker, m, col, col_buf);
+        }
+        if (!col_px) continue;
+
+        size_t base = (size_t)row * NCG_H;
+        const uint8_t *src_col = col_px - y;
+        if (is_glow) {
+            for (int py = cy0; py < cy1; py++) {
+                uint8_t mv = src_col[py];
+                if (mv == 0) continue;
+                int eff = (a_gain == 256) ? (int)mv : (((int)mv * a_gain) >> 8);
+                if (eff > 0) {
+                    glow_pixel(sr, sg, sb, (int)(base + (size_t)py), c, eff);
+                }
+            }
+        } else if (a_gain >= 256) {
+            for (int py = cy0; py < cy1; py++) {
+                uint8_t mv = src_col[py];
+                if (mv == 0) continue;
+                size_t idx = base + (size_t)py;
+                if (mv == 255) {
                     sr[idx] = c.r; sg[idx] = c.g; sb[idx] = c.b;
                 } else {
+                    int eff = (int)mv;
                     int inv = 256 - eff;
                     sr[idx] = (uint8_t)((sr[idx] * inv + c.r * eff) >> 8);
                     sg[idx] = (uint8_t)((sg[idx] * inv + c.g * eff) >> 8);
                     sb[idx] = (uint8_t)((sb[idx] * inv + c.b * eff) >> 8);
                 }
             }
+        } else {
+            for (int py = cy0; py < cy1; py++) {
+                uint8_t mv = src_col[py];
+                if (mv == 0) continue;
+                int eff = ((int)mv * a_gain) >> 8;
+                if (eff <= 0) continue;
+                size_t idx = base + (size_t)py;
+                int inv = 256 - eff;
+                sr[idx] = (uint8_t)((sr[idx] * inv + c.r * eff) >> 8);
+                sg[idx] = (uint8_t)((sg[idx] * inv + c.g * eff) >> 8);
+                sb[idx] = (uint8_t)((sb[idx] * inv + c.b * eff) >> 8);
+            }
         }
     }
+}
+
+static inline float eval_round_rect_sdf(float dx, float dy, float rad) {
+    if (dx <= 0.0f && dy <= 0.0f) {
+        return (dx > dy ? dx : dy) - rad;
+    }
+    if (dx <= 0.0f) {
+        return dy - rad;
+    }
+    if (dy <= 0.0f) {
+        return dx - rad;
+    }
+    return sqrtf(dx * dx + dy * dy) - rad;
 }
 
 static void hle_round_rect_common(
@@ -781,29 +931,89 @@ static void hle_round_rect_common(
     if (is_frame && stroke >= max_rad) is_frame = false;
 
     ncg_g_rgb_t c = unpack_rgb_word(rgb_word);
-    float fa = (float)(alpha > 255 ? 255 : alpha);
+    int clamped_alpha = alpha > 255 ? 255 : alpha;
+    float fa = (float)clamped_alpha;
+
+    int solid_y0 = iy1, solid_y1 = iy0;
+    if (!is_frame) {
+        solid_y0 = (int)ceilf(ry + 0.001f);
+        solid_y1 = (int)floorf(ry + rh - 1.001f) + 1;
+        if (solid_y0 < iy0) solid_y0 = iy0;
+        if (solid_y1 > iy1) solid_y1 = iy1;
+    }
+
+    int hole_y0 = iy1, hole_y1 = iy0;
+    if (is_frame) {
+        hole_y0 = (int)ceilf(ry + stroke + 0.001f);
+        hole_y1 = (int)floorf(ry + rh - stroke - 1.001f) + 1;
+        if (hole_y0 < iy0) hole_y0 = iy0;
+        if (hole_y1 > iy1) hole_y1 = iy1;
+    }
 
     for (int row = 0; row < NCG_STRIP; row++) {
         int x = s->x0 - row;
         float px = (float)x + 0.5f;
         if (px < rx - 1.0f || px > rx + rw + 1.0f) continue;
         float dx = fabsf(px - cx) - bx;
-        float qx = dx > 0.0f ? dx : 0.0f;
         size_t base = (size_t)row * NCG_H;
-        for (int y = iy0; y < iy1; y++) {
-            float py = (float)y + 0.5f;
-            float dy = fabsf(py - cy) - by;
-            float d;
-            if (rad > 0.0f) {
-                float qy = dy > 0.0f ? dy : 0.0f;
-                float out = sqrtf(qx * qx + qy * qy);
-                float inn = dx > dy ? dx : dy;
-                if (inn > 0.0f) inn = 0.0f;
-                d = out + inn - rad;
-            } else {
-                float qy = dy > 0.0f ? dy : 0.0f;
-                d = (dx > 0.0f || dy > 0.0f) ? sqrtf(qx * qx + qy * qy) : (dx > dy ? dx : dy);
+
+        if (!is_frame && dx <= 0.0f && (dx - rad) <= -0.5f && solid_y0 < solid_y1) {
+            for (int y = iy0; y < solid_y0; y++) {
+                float dy = fabsf(((float)y + 0.5f) - cy) - by;
+                float d = eval_round_rect_sdf(dx, dy, rad);
+                float cov = 0.5f - d;
+                if (cov <= 0.0f) continue;
+                if (cov > 1.0f) cov = 1.0f;
+                blend_pixel(sr, sg, sb, (int)(base + (size_t)y), c, (int)(cov * fa + 0.5f));
             }
+            size_t span = (size_t)(solid_y1 - solid_y0);
+            if (clamped_alpha >= 255) {
+                memset(sr + base + (size_t)solid_y0, c.r, span);
+                memset(sg + base + (size_t)solid_y0, c.g, span);
+                memset(sb + base + (size_t)solid_y0, c.b, span);
+            } else {
+                int inv = 256 - clamped_alpha;
+                for (int y = solid_y0; y < solid_y1; y++) {
+                    size_t idx = base + (size_t)y;
+                    sr[idx] = (uint8_t)((sr[idx] * inv + c.r * clamped_alpha) >> 8);
+                    sg[idx] = (uint8_t)((sg[idx] * inv + c.g * clamped_alpha) >> 8);
+                    sb[idx] = (uint8_t)((sb[idx] * inv + c.b * clamped_alpha) >> 8);
+                }
+            }
+            for (int y = solid_y1; y < iy1; y++) {
+                float dy = fabsf(((float)y + 0.5f) - cy) - by;
+                float d = eval_round_rect_sdf(dx, dy, rad);
+                float cov = 0.5f - d;
+                if (cov <= 0.0f) continue;
+                if (cov > 1.0f) cov = 1.0f;
+                blend_pixel(sr, sg, sb, (int)(base + (size_t)y), c, (int)(cov * fa + 0.5f));
+            }
+            continue;
+        }
+
+        if (is_frame && dx <= 0.0f && (dx - rad) < -(stroke + 0.501f) && hole_y0 < hole_y1) {
+            for (int y = iy0; y < hole_y0; y++) {
+                float dy = fabsf(((float)y + 0.5f) - cy) - by;
+                float d = eval_round_rect_sdf(dx, dy, rad);
+                float cov = fminf(0.5f - d, d + stroke + 0.5f);
+                if (cov <= 0.0f) continue;
+                if (cov > 1.0f) cov = 1.0f;
+                blend_pixel(sr, sg, sb, (int)(base + (size_t)y), c, (int)(cov * fa + 0.5f));
+            }
+            for (int y = hole_y1; y < iy1; y++) {
+                float dy = fabsf(((float)y + 0.5f) - cy) - by;
+                float d = eval_round_rect_sdf(dx, dy, rad);
+                float cov = fminf(0.5f - d, d + stroke + 0.5f);
+                if (cov <= 0.0f) continue;
+                if (cov > 1.0f) cov = 1.0f;
+                blend_pixel(sr, sg, sb, (int)(base + (size_t)y), c, (int)(cov * fa + 0.5f));
+            }
+            continue;
+        }
+
+        for (int y = iy0; y < iy1; y++) {
+            float dy = fabsf(((float)y + 0.5f) - cy) - by;
+            float d = eval_round_rect_sdf(dx, dy, rad);
             float cov = is_frame
                 ? fminf(0.5f - d, d + stroke + 0.5f)
                 : (0.5f - d);
@@ -1065,12 +1275,16 @@ static void hle_text_draw(
 
     int sx_lo = s->x0 - NCG_STRIP + 1;
     int sx_hi = s->x0 + 1;
-    if (t->x1 <= sx_lo || t->x0 >= sx_hi || t->y1 <= s->y0 || t->y0 >= s->y1) return;
+    if (t->x1 < sx_lo || t->x0 >= sx_hi || t->y1 <= s->y0 || t->y0 >= s->y1) return;
 
     int cnt = t->count > 24 ? 24 : t->count;
     for (int i = 0; i < cnt; i++) {
+        int gx = t->x[i];
+        if (gx >= sx_hi || gx + t->m[i].w <= sx_lo) continue;
+        int gy = t->y[i];
+        if (gy >= s->y1 || gy + t->m[i].h <= s->y0) continue;
         uint32_t glyph_a8_addr = text_addr + (uint32_t)(i * (int)sizeof(ncg_g_a8_t));
-        hle_mask_common(ctx, worker, strip_addr, glyph_a8_addr, t->x[i], t->y[i], rgb_word, alpha, 0, NCG_W, false);
+        hle_mask_common(ctx, worker, strip_addr, glyph_a8_addr, gx, gy, rgb_word, alpha, 0, NCG_W, false);
     }
 }
 
@@ -1338,6 +1552,14 @@ static void stub_code_hook(uc_engine *uc, uint64_t address, uint32_t size, void 
         int regs2[2] = { UC_ARM_REG_R0, UC_ARM_REG_R1 };
         void *ptrs2[2] = { &r0, &r1 };
         ctx->uc_api.reg_read_batch(uc, regs2, ptrs2, 2);
+    } else if (stub_id == STUB_HLE_FIELD) {
+        int regs3[3] = { UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2 };
+        void *ptrs3[3] = { &r0, &r1, &r2 };
+        ctx->uc_api.reg_read_batch(uc, regs3, ptrs3, 3);
+    } else if (stub_id == STUB_HLE_TEXT_DRAW) {
+        int regs4[4] = { UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3 };
+        void *ptrs4[4] = { &r0, &r1, &r2, &r3 };
+        ctx->uc_api.reg_read_batch(uc, regs4, ptrs4, 4);
     } else if (stub_id == STUB_HLE_ROUND_RECT || stub_id == STUB_HLE_LINE) {
         int regs8[8] = {
             UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
@@ -1937,7 +2159,7 @@ static void build_stub_page(NCTSimContext *ctx) {
     snprintf(ctx->model_mem->unit_kmh, sizeof(ctx->model_mem->unit_kmh), "km/h");
     snprintf(ctx->model_mem->unit_mph, sizeof(ctx->model_mem->unit_mph), "mph");
     snprintf(ctx->model_mem->about_text, sizeof(ctx->model_mem->about_text),
-             "NCT模拟器 v1.1.2\nARM64 JIT + 零 JIT (TCI) 双引擎\n支持 API 12–14 主题实时交互预览");
+             "NCT模拟器 v1.1.3\nARM64 JIT + 零 JIT (TCI) 双引擎\n支持 API 12–14 主题实时交互预览");
 
     /* Wire up ncg_g_model_t block pointers & sizes */
     ncg_g_model_t *m = &ctx->model_mem->model;
@@ -2326,7 +2548,8 @@ static void install_libncg_hle_patches(NCTSimContext *ctx, uint32_t code_bytes) 
         { STUB_HLE_LINE,       3008u, { 0xb5,0xee,0x40,0x2a,0x2d,0xe9,0xf0,0x4f,0x2d,0xed,0x10,0x8b,0xf1,0xee,0x10,0xfa,0xad,0xf2,0x4c,0x4d,0x0d,0xf2,0x1f,0x33 } },
         { STUB_HLE_IMAGE,         1812u, { 0x2d,0xe9,0xf0,0x4f,0x9d,0xb0,0x80,0x46,0x26,0x98,0x03,0x91,0x0e,0x92,0x00,0x28,0x16,0xdd,0xb1,0xf9,0x0c,0x50,0x08,0x46 } },
         { STUB_HLE_POLY,          3216u, { 0x2d,0xe9,0xf0,0x4f,0x2d,0xed,0x10,0x8b,0xad,0xf2,0x44,0x4d,0x1b,0xad,0x2b,0x60,0x0d,0xf2,0xb7,0x23,0x23,0xf0,0x0f,0x04 } },
-        { STUB_HLE_TEXT_SET_LONG,  522u, { 0x2d,0xe9,0xf0,0x4f,0x0f,0x1e,0x89,0xb0,0x16,0x46,0xdd,0xf8,0x48,0xb0,0xdd,0xf8,0x50,0x90,0x01,0x90,0x0b,0xdd,0x4f,0xf4 } }
+        { STUB_HLE_TEXT_SET_LONG,  522u, { 0x2d,0xe9,0xf0,0x4f,0x0f,0x1e,0x89,0xb0,0x16,0x46,0xdd,0xf8,0x48,0xb0,0xdd,0xf8,0x50,0x90,0x01,0x90,0x0b,0xdd,0x4f,0xf4 } },
+        { STUB_HLE_TEXT_DRAW,      176u, { 0x2d,0xe9,0xf0,0x41,0x88,0xb0,0xb1,0xf9,0x80,0xc1,0x07,0x92,0xbc,0xf1,0x00,0x0f,0x4b,0xd0,0x02,0x68,0xb1,0xf9,0x82,0x41 } }
     };
     if (code_bytes < 24u || code_bytes > GUEST_SEG1_SIZE) return;
     const size_t n_sigs = sizeof(sigs) / sizeof(sigs[0]);
@@ -3322,7 +3545,10 @@ bool nct_sim_render_frame_ex(
         dirty_count = raw_count;
     } else {
         int mask_div = div - 1;
-        int phase = (int)(ctx->interlace_phase & (uint32_t)mask_div);
+        static const int bayer4[4] = { 0, 2, 1, 3 };
+        int phase = (div == 4)
+            ? bayer4[ctx->interlace_phase & 3u]
+            : (int)(ctx->interlace_phase & (uint32_t)mask_div);
         ctx->interlace_phase++;
         for (int i = 0; i < raw_count; i++) {
             int si = raw_dirty[i];
@@ -3354,7 +3580,7 @@ bool nct_sim_render_frame_ex(
         dc.nworkers = nworkers;
 
         if (nworkers > 1) {
-            dispatch_apply_f((size_t)nworkers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), &dc, draw_worker_slice_fn);
+            dispatch_apply_f((size_t)nworkers, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), &dc, draw_worker_slice_fn);
         } else {
             draw_worker_slice_fn(&dc, 0);
         }

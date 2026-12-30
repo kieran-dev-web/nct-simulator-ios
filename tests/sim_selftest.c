@@ -66,6 +66,36 @@ static void ib_reloc(ImgBuilder *b, uint32_t off) {
     b->relocs[b->reloc_cnt++] = off;
 }
 
+static void ib_f32(ImgBuilder *b, float v) {
+    uint32_t u = 0;
+    memcpy(&u, &v, 4);
+    ib_u32(b, u);
+}
+
+static void ib_bl(ImgBuilder *b, uint32_t target_off) {
+    uint32_t pc = (uint32_t)b->len + 4u;
+    int32_t imm = (int32_t)target_off - (int32_t)pc;
+    uint32_t u = (uint32_t)imm;
+    uint16_t S = (uint16_t)((u >> 24) & 1u);
+    uint16_t I1 = (uint16_t)((u >> 23) & 1u);
+    uint16_t I2 = (uint16_t)((u >> 22) & 1u);
+    uint16_t J1 = (uint16_t)((~I1 ^ S) & 1u);
+    uint16_t J2 = (uint16_t)((~I2 ^ S) & 1u);
+    uint16_t imm10 = (uint16_t)((u >> 12) & 0x3FFu);
+    uint16_t imm11 = (uint16_t)((u >> 1) & 0x7FFu);
+    ib_u16(b, (uint16_t)(0xF000u | (S << 10) | imm10));
+    ib_u16(b, (uint16_t)(0xD000u | (J1 << 13) | (J2 << 11) | imm11));
+}
+
+static void ib_vldr_s(ImgBuilder *b, int sd, int rn, uint32_t byte_off) {
+    uint16_t d = (uint16_t)(sd & 1);
+    uint16_t vd = (uint16_t)((sd >> 1) & 0xF);
+    uint16_t hw1 = (uint16_t)(0xED90u | (d << 6) | (uint16_t)(rn & 0xF));
+    uint16_t hw2 = (uint16_t)((vd << 12) | 0x0A00u | ((byte_off >> 2) & 0xFFu));
+    ib_u16(b, hw1);
+    ib_u16(b, hw2);
+}
+
 static uint32_t crc32_ieee(const uint8_t *data, size_t len) {
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; i++) {
@@ -388,6 +418,247 @@ static uint8_t *build_test_nct1(size_t *out_size) {
     return pkg;
 }
 
+/*
+ * Generates an API 12 NCT1 theme with 3 exact libncg.a HLE signatures:
+ * - STUB_HLE_ROUND_RECT (1972 B)
+ * - STUB_HLE_ROUND_FRAME (3324 B)
+ * - STUB_HLE_TEXT_DRAW (176 B)
+ * Exercises solid round_rect fast-path, hollow round_frame skip-interior fast-path,
+ * STUB_HLE_TEXT_DRAW interception, and sequential 8-column NCG_FMT_Z8 decoding.
+ */
+static uint8_t *build_hle_test_nct1(size_t *out_size) {
+    static const uint8_t sig_round_rect[24] = {
+        0xb5,0xee,0x40,0x1a,0x2d,0xe9,0xf0,0x4f,0x96,0x46,0x2d,0xed,0x10,0x8b,0xf1,0xee,0x10,0xfa,0xad,0xf5,0x1b,0x7d,0xf5,0xee
+    };
+    static const uint8_t sig_round_frame[24] = {
+        0xb5,0xee,0x40,0x1a,0x2d,0xe9,0xf0,0x4f,0x2d,0xed,0x08,0x8b,0xf1,0xee,0x10,0xfa,0xad,0xf5,0x23,0x7d,0x0d,0xf1,0x7c,0x0c
+    };
+    static const uint8_t sig_text_draw[24] = {
+        0x2d,0xe9,0xf0,0x41,0x88,0xb0,0xb1,0xf9,0x80,0xc1,0x07,0x92,0xbc,0xf1,0x00,0x0f,0x4b,0xd0,0x02,0x68,0xb1,0xf9,0x82,0x41
+    };
+
+    ImgBuilder b;
+    memset(&b, 0, sizeof(b));
+
+    ib_u32(&b, 0); /* Offset 0: theme entry pointer */
+    ib_reloc(&b, 0);
+
+    /* open(r0=api) -> return 1 */
+    ib_align4(&b);
+    uint32_t open_off = (uint32_t)b.len;
+    ib_u16(&b, 0x2001); /* movs r0, #1 */
+    ib_u16(&b, 0x4770); /* bx lr */
+
+    /* update(r0=frame, r1=dirty) -> mark all 107 strips dirty */
+    ib_align4(&b);
+    uint32_t upd_off = (uint32_t)b.len;
+    ib_u16(&b, 0x4A03); /* ldr r2, [pc, #12] -> Align4(0x04)=0x04 + 12 = 0x10 */
+    ib_u16(&b, 0x2300); /* movs r3, #0 */
+    ib_u16(&b, 0x2B6B); /* cmp r3, #107 */
+    ib_u16(&b, 0xDA03); /* bge +6 -> 0x0E */
+    ib_u16(&b, 0xF841); ib_u16(&b, 0x2023); /* str.w r2, [r1, r3, lsl #2] */
+    ib_u16(&b, 0x3301); /* adds r3, #1 */
+    ib_u16(&b, 0xE7F9); /* b -14 -> 0x04 */
+    ib_u16(&b, 0x4770); /* bx lr */
+    ib_u16(&b, 0xBF00); /* nop */
+    ib_u32(&b, 0x3FFFFFFFu);
+
+    /* Reserve placeholders for 3 HLE-patched functions (4-byte aligned) */
+    ib_align4(&b);
+    uint32_t fn_round_rect_off = (uint32_t)b.len;
+    ib_ensure(&b, 1972);
+    memcpy(b.buf + b.len, sig_round_rect, 24);
+    b.len += 24;
+    for (size_t i = 24; i < 1972; i += 2) ib_u16(&b, 0xBF00);
+
+    ib_align4(&b);
+    uint32_t fn_round_frame_off = (uint32_t)b.len;
+    ib_ensure(&b, 3324);
+    memcpy(b.buf + b.len, sig_round_frame, 24);
+    b.len += 24;
+    for (size_t i = 24; i < 3324; i += 2) ib_u16(&b, 0xBF00);
+
+    ib_align4(&b);
+    uint32_t fn_text_draw_off = (uint32_t)b.len;
+    ib_ensure(&b, 176);
+    memcpy(b.buf + b.len, sig_text_draw, 24);
+    b.len += 24;
+    for (size_t i = 24; i < 176; i += 2) ib_u16(&b, 0xBF00);
+
+    /* Z8 8x16 glyph bitmap (single anchor for cols 0..7) */
+    ib_align4(&b);
+    uint32_t z8_off = (uint32_t)b.len;
+    const uint8_t z8_bytes[] = {
+        0x02, 0x00,                               /* anchor[0] = 2 */
+        0x0F,                                     /* col 0: 16x 0 */
+        0x8F,                                     /* col 1: 16x 255 */
+        0xC3, 0x40, 0x80, 0xC0, 0xFF, 0x0B,       /* col 2: 4 raw + 12x 0 */
+        0x07, 0x87,                               /* col 3: 8x 0 + 8x 255 */
+        0x83, 0x03, 0xC1, 0x80, 0x40, 0x05,       /* col 4: 4x 255 + 4x 0 + 2 raw + 6x 0 */
+        0x0F,                                     /* col 5: 16x 0 */
+        0x8F,                                     /* col 6: 16x 255 */
+        0x0E, 0xC0, 0x80                          /* col 7: 15x 0 + 1 raw (0x80) */
+    };
+    ib_ensure(&b, sizeof(z8_bytes));
+    memcpy(b.buf + b.len, z8_bytes, sizeof(z8_bytes));
+    b.len += sizeof(z8_bytes);
+
+    /* ncg_g_text_t (300 bytes) */
+    ib_align4(&b);
+    uint32_t text_off = (uint32_t)b.len;
+    uint32_t text_start = text_off;
+    ib_ensure(&b, 300);
+    memset(b.buf + b.len, 0, 300);
+    b.len += 300;
+    /* m[0]: px, w=8, h=16, fmt=1 */
+    b.buf[text_start + 0] = (uint8_t)(z8_off & 0xFFu);
+    b.buf[text_start + 1] = (uint8_t)((z8_off >> 8) & 0xFFu);
+    b.buf[text_start + 2] = (uint8_t)((z8_off >> 16) & 0xFFu);
+    b.buf[text_start + 3] = (uint8_t)((z8_off >> 24) & 0xFFu);
+    ib_reloc(&b, text_start + 0);
+    b.buf[text_start + 4] = 8; b.buf[text_start + 5] = 0;   /* w = 8 */
+    b.buf[text_start + 6] = 16; b.buf[text_start + 7] = 0;  /* h = 16 */
+    b.buf[text_start + 8] = 1; b.buf[text_start + 9] = 0;   /* fmt = 1 (Z8) */
+    /* x[0] at +192 = 320, y[0] at +240 = 100 */
+    b.buf[text_start + 192] = (uint8_t)(320 & 0xFF); b.buf[text_start + 193] = (uint8_t)(320 >> 8);
+    b.buf[text_start + 240] = 100; b.buf[text_start + 241] = 0;
+    /* count=1, x0=320, x1=328, y0=100, y1=116 at +288..+297 */
+    b.buf[text_start + 288] = 1;
+    b.buf[text_start + 290] = (uint8_t)(320 & 0xFF); b.buf[text_start + 291] = (uint8_t)(320 >> 8);
+    b.buf[text_start + 292] = (uint8_t)(328 & 0xFF); b.buf[text_start + 293] = (uint8_t)(328 >> 8);
+    b.buf[text_start + 294] = 100;
+    b.buf[text_start + 296] = 116;
+
+    /* Float + color constant table (4-byte aligned) */
+    ib_align4(&b);
+    uint32_t consts_off = (uint32_t)b.len;
+    ib_f32(&b, 20.0f);  /* +0 */
+    ib_f32(&b, 120.0f); /* +4 */
+    ib_f32(&b, 80.0f);  /* +8 */
+    ib_f32(&b, 12.0f);  /* +12 */
+    ib_f32(&b, 160.0f); /* +16 */
+    ib_f32(&b, 10.0f);  /* +20 */
+    ib_f32(&b, 4.0f);   /* +24 */
+    ib_u32(&b, 0x002040FFu); /* +28: rgb(0xFF, 0x40, 0x20) */
+    ib_u32(&b, 0x0080E020u); /* +32: rgb(0x20, 0xE0, 0x80) */
+    ib_u32(&b, 0x0010C0F0u); /* +36: rgb(0xF0, 0xC0, 0x10) */
+
+    /* draw(r0=frame, r1=strip) */
+    ib_align4(&b);
+    uint32_t draw_off = (uint32_t)b.len;
+    ib_u16(&b, 0xB5F0); /* push {r4, r5, r6, r7, lr} */
+    ib_u16(&b, 0x1C0D); /* mov r5, r1 (strip) */
+    /* Clear strip planes r/g/b (3840 bytes) to (10, 20, 30) */
+    ib_u16(&b, 0x692C); /* ldr r4, [r5, #16] (r) */
+    ib_u16(&b, 0x696E); /* ldr r6, [r5, #20] (g) */
+    ib_u16(&b, 0x69AF); /* ldr r7, [r5, #24] (b) */
+    ib_u16(&b, 0x2000); /* movs r0, #0 */
+    ib_u16(&b, 0xF44F); ib_u16(&b, 0x6170); /* mov.w r1, #3840 */
+    /* loop_clr: */
+    uint32_t clr_loop = (uint32_t)b.len;
+    ib_u16(&b, 0x4288); /* cmp r0, r1 */
+    ib_u16(&b, 0xDA06); /* bge after_clr (+12 bytes) */
+    ib_u16(&b, 0x220A); /* movs r2, #10 */
+    ib_u16(&b, 0x5422); /* strb r2, [r4, r0] */
+    ib_u16(&b, 0x2214); /* movs r2, #20 */
+    ib_u16(&b, 0x5432); /* strb r2, [r6, r0] */
+    ib_u16(&b, 0x221E); /* movs r2, #30 */
+    ib_u16(&b, 0x543A); /* strb r2, [r7, r0] */
+    ib_u16(&b, 0x3001); /* adds r0, #1 */
+    int32_t clr_back = ((int32_t)clr_loop - ((int32_t)b.len + 4)) / 2;
+    ib_u16(&b, (uint16_t)(0xE000u | (clr_back & 0x7FF)));
+    /* after_clr: load consts_off into r4 */
+    uint32_t ldr_consts_pos = (uint32_t)b.len;
+    ib_u16(&b, 0x4C00); /* ldr r4, [pc, #imm] (patched below) */
+
+    /* 1. fn_round_rect(strip, 20, 20, 120, 80, 12, rgb(FF,40,20), 255) */
+    ib_u16(&b, 0x1C28); /* mov r0, r5 */
+    ib_u16(&b, 0x69E1); /* ldr r1, [r4, #28] */
+    ib_u16(&b, 0x22FF); /* movs r2, #255 */
+    ib_vldr_s(&b, 0, 4, 0);  /* s0 = 20 */
+    ib_vldr_s(&b, 1, 4, 0);  /* s1 = 20 */
+    ib_vldr_s(&b, 2, 4, 4);  /* s2 = 120 */
+    ib_vldr_s(&b, 3, 4, 8);  /* s3 = 80 */
+    ib_vldr_s(&b, 4, 4, 12); /* s4 = 12 */
+    ib_bl(&b, fn_round_rect_off);
+
+    /* 2. fn_round_frame(strip, 160, 20, 120, 80, 10, 4, rgb(20,E0,80), 255) */
+    ib_u16(&b, 0x1C28); /* mov r0, r5 */
+    ib_u16(&b, 0x6A21); /* ldr r1, [r4, #32] */
+    ib_u16(&b, 0x22FF); /* movs r2, #255 */
+    ib_vldr_s(&b, 0, 4, 16); /* s0 = 160 */
+    ib_vldr_s(&b, 1, 4, 0);  /* s1 = 20 */
+    ib_vldr_s(&b, 2, 4, 4);  /* s2 = 120 */
+    ib_vldr_s(&b, 3, 4, 8);  /* s3 = 80 */
+    ib_vldr_s(&b, 4, 4, 20); /* s4 = 10 */
+    ib_vldr_s(&b, 5, 4, 24); /* s5 = 4 */
+    ib_bl(&b, fn_round_frame_off);
+
+    /* 3. fn_text_draw(strip, &text_obj, rgb(F0,C0,10), 255) */
+    ib_u16(&b, 0x1C28); /* mov r0, r5 */
+    uint32_t ldr_text_pos = (uint32_t)b.len;
+    ib_u16(&b, 0x4900); /* ldr r1, [pc, #imm] (patched below) */
+    ib_u16(&b, 0x6A62); /* ldr r2, [r4, #36] */
+    ib_u16(&b, 0x23FF); /* movs r3, #255 */
+    ib_bl(&b, fn_text_draw_off);
+
+    ib_u16(&b, 0xBDF0); /* pop {r4, r5, r6, r7, pc} */
+
+    ib_align4(&b);
+    uint32_t lit_consts = (uint32_t)b.len;
+    ib_reloc(&b, lit_consts);
+    ib_u32(&b, consts_off);
+    uint32_t lit_text = (uint32_t)b.len;
+    ib_reloc(&b, lit_text);
+    ib_u32(&b, text_off);
+
+    b.buf[ldr_consts_pos] = (uint8_t)((lit_consts - ((ldr_consts_pos + 4u) & ~3u)) >> 2);
+    b.buf[ldr_text_pos]   = (uint8_t)((lit_text   - ((ldr_text_pos   + 4u) & ~3u)) >> 2);
+
+    ib_align4(&b);
+    uint32_t name_off = ib_cstr(&b, "hle_test");
+    uint32_t disp_off = ib_cstr(&b, "HLE光栅自测");
+
+    ib_align4(&b);
+    uint32_t theme_off = (uint32_t)b.len;
+    b.buf[0] = (uint8_t)(theme_off & 0xFFu);
+    b.buf[1] = (uint8_t)((theme_off >> 8) & 0xFFu);
+    b.buf[2] = (uint8_t)((theme_off >> 16) & 0xFFu);
+    b.buf[3] = (uint8_t)((theme_off >> 24) & 0xFFu);
+
+    ib_u32(&b, 12); /* api */
+    ib_u32(&b, 12); /* need */
+    ib_reloc(&b, (uint32_t)b.len); ib_u32(&b, name_off);
+    ib_reloc(&b, (uint32_t)b.len); ib_u32(&b, disp_off);
+    ib_reloc(&b, (uint32_t)b.len); ib_u32(&b, open_off | 1u);
+    ib_reloc(&b, (uint32_t)b.len); ib_u32(&b, upd_off | 1u);
+    ib_reloc(&b, (uint32_t)b.len); ib_u32(&b, draw_off | 1u);
+    for (int i = 0; i < 11; i++) ib_u32(&b, 0);
+
+    while ((b.len & 63u) != 0) ib_u8(&b, 0);
+    uint32_t img_size = (uint32_t)b.len;
+    for (size_t i = 0; i < b.reloc_cnt; i++) ib_u32(&b, b.relocs[i]);
+    uint32_t crc = crc32_ieee(b.buf, b.len);
+
+    size_t total = 64u + b.len;
+    uint8_t *pkg = (uint8_t *)calloc(1, total);
+    assert(pkg != NULL);
+    memcpy(pkg, "NCT1", 4);
+    pkg[4] = 12;
+    memcpy(pkg + 8, "HLE光栅自测", strlen("HLE光栅自测"));
+    uint32_t hdr[6] = { img_size, 64u, 0u, (uint32_t)b.reloc_cnt, crc, 0u };
+    for (int i = 0; i < 6; i++) {
+        pkg[40 + i * 4 + 0] = (uint8_t)(hdr[i] & 0xFFu);
+        pkg[40 + i * 4 + 1] = (uint8_t)((hdr[i] >> 8) & 0xFFu);
+        pkg[40 + i * 4 + 2] = (uint8_t)((hdr[i] >> 16) & 0xFFu);
+        pkg[40 + i * 4 + 3] = (uint8_t)((hdr[i] >> 24) & 0xFFu);
+    }
+    memcpy(pkg + 64, b.buf, b.len);
+    free(b.buf);
+    *out_size = total;
+    return pkg;
+}
+
 /* ============================================================================
  * Host Callbacks & Helpers
  * ============================================================================ */
@@ -471,7 +742,7 @@ int main(int argc, char **argv) {
     assert(fb_native && fb_test);
 
     /* 1. TCI Multi-worker (workers=3) 60-frame + Key/Setting/Tab Test */
-    printf("[1/5] Testing UnicornTCI (workers=3, 60 frames + interactions)...\n");
+    printf("[1/6] Testing UnicornTCI (workers=3, 60 frames + interactions)...\n");
     NCTSimContext *tci = nct_sim_create_ex(nct, nct_sz, 3, NCT_SIM_ENGINE_TCI, &cbs, err, sizeof(err));
     assert(tci != NULL && "Failed to create TCI context");
     NCTSimThemeInfo info;
@@ -510,7 +781,7 @@ int main(int argc, char **argv) {
     nct_sim_destroy(tci);
 
     /* 2. Anti-tearing Interlace Verification (NATIVE vs SMOOTH / TURBO / AUTO) */
-    printf("[2/5] Testing Smooth/Turbo/Auto pending_dirty anti-tearing parity...\n");
+    printf("[2/6] Testing Smooth/Turbo/Auto pending_dirty anti-tearing parity...\n");
     init_default_input(&in, 50.0f);
     NCTSimContext *ref = nct_sim_create_ex(nct, nct_sz, 3, NCT_SIM_ENGINE_TCI, &cbs, err, sizeof(err));
     assert(ref != NULL);
@@ -538,7 +809,7 @@ int main(int argc, char **argv) {
     if (test_jit) {
         NCTSimJITStatus js;
         nct_sim_probe_jit_status(&js);
-        printf("[3/5] Testing UnicornJIT (probe jit_available=%d)...\n", js.jit_available ? 1 : 0);
+        printf("[3/6] Testing UnicornJIT (probe jit_available=%d)...\n", js.jit_available ? 1 : 0);
         assert(js.jit_available && "Expected JIT available on host selftest");
 
         NCTSimContext *jit = nct_sim_create_ex(nct, nct_sz, 3, NCT_SIM_ENGINE_JIT, &cbs, err, sizeof(err));
@@ -566,7 +837,7 @@ int main(int argc, char **argv) {
         assert(jdiffs == 0 && "JIT output differs from TCI!");
         nct_sim_destroy(jit);
 
-        printf("[4/5] Testing 5x JIT hot-reload cycles...\n");
+        printf("[4/6] Testing 5x JIT hot-reload cycles...\n");
         for (int r = 0; r < 5; r++) {
             NCTSimContext *hr = nct_sim_create_ex(nct, nct_sz, 3, NCT_SIM_ENGINE_JIT, &cbs, err, sizeof(err));
             assert(hr != NULL);
@@ -577,11 +848,11 @@ int main(int argc, char **argv) {
         }
         printf("  5x JIT hot-reload OK!\n");
     } else {
-        printf("[3-4/5] Skipped JIT test (--no-jit).\n");
+        printf("[3-4/6] Skipped JIT test (--no-jit).\n");
     }
 
     /* 5. Malformed Input Resilience */
-    printf("[5/5] Testing malformed/error input handling...\n");
+    printf("[5/6] Testing malformed/error input handling...\n");
     uint8_t bad_short[16] = {0};
     assert(nct_sim_create_ex(bad_short, sizeof(bad_short), 2, NCT_SIM_ENGINE_TCI, &cbs, err, sizeof(err)) == NULL);
     assert(err[0] != '\0');
@@ -596,6 +867,52 @@ int main(int argc, char **argv) {
     assert(nct_sim_create_ex(bad_crc, nct_sz, 2, NCT_SIM_ENGINE_TCI, &cbs, err, sizeof(err)) == NULL);
     assert(strstr(err, "CRC32") != NULL);
     free(bad_crc);
+
+    /* 6. HLE Rasterizer + STUB_HLE_TEXT_DRAW + Sequential Z8 Verification */
+    printf("[6/6] Testing HLE round_rect / round_frame / STUB_HLE_TEXT_DRAW (Z8)...\n");
+    size_t hle_sz = 0;
+    uint8_t *hle_nct = build_hle_test_nct1(&hle_sz);
+    NCTSimContext *hle_tci = nct_sim_create_ex(hle_nct, hle_sz, 3, NCT_SIM_ENGINE_TCI, &cbs, err, sizeof(err));
+    assert(hle_tci != NULL && "Failed to create HLE test TCI context");
+    NCTSimThemeInfo hle_info;
+    assert(nct_sim_get_info(hle_tci, &hle_info));
+    assert(hle_info.hle_hook_count == 3);
+    nct_sim_set_quality_mode(hle_tci, NCT_SIM_QUALITY_NATIVE);
+    assert(nct_sim_render_frame_ex(hle_tci, &in, 0.016f, true, fb_native, NCT_SIM_W * 4, true, &st));
+    assert(!st.had_error);
+
+    #define PX_AT(fb, px_x, px_y, ch) ((fb)[((size_t)(px_y) * NCT_SIM_W + (size_t)(px_x)) * 4u + (ch)])
+    /* Background (5, 5) == (10, 20, 30) */
+    assert(PX_AT(fb_native, 5, 5, 2) == 10 && PX_AT(fb_native, 5, 5, 1) == 20 && PX_AT(fb_native, 5, 5, 0) == 30);
+    /* round_rect solid interior (80, 60) == (0xFF, 0x40, 0x20), outside corner (20, 20) == bg */
+    assert(PX_AT(fb_native, 80, 60, 2) == 0xFF && PX_AT(fb_native, 80, 60, 1) == 0x40 && PX_AT(fb_native, 80, 60, 0) == 0x20);
+    assert(PX_AT(fb_native, 20, 20, 2) == 10 && PX_AT(fb_native, 20, 20, 1) == 20 && PX_AT(fb_native, 20, 20, 0) == 30);
+    /* round_frame hollow interior (220, 60) == bg; 4 borders == (0x20, 0xE0, 0x80) */
+    assert(PX_AT(fb_native, 220, 60, 2) == 10 && PX_AT(fb_native, 220, 60, 1) == 20 && PX_AT(fb_native, 220, 60, 0) == 30);
+    assert(PX_AT(fb_native, 220, 22, 2) == 0x20 && PX_AT(fb_native, 220, 22, 1) == 0xE0 && PX_AT(fb_native, 220, 22, 0) == 0x80);
+    assert(PX_AT(fb_native, 220, 98, 2) == 0x20 && PX_AT(fb_native, 220, 98, 1) == 0xE0 && PX_AT(fb_native, 220, 98, 0) == 0x80);
+    assert(PX_AT(fb_native, 162, 60, 2) == 0x20 && PX_AT(fb_native, 162, 60, 1) == 0xE0 && PX_AT(fb_native, 162, 60, 0) == 0x80);
+    assert(PX_AT(fb_native, 278, 60, 2) == 0x20 && PX_AT(fb_native, 278, 60, 1) == 0xE0 && PX_AT(fb_native, 278, 60, 0) == 0x80);
+    /* STUB_HLE_TEXT_DRAW Z8 8x16 glyph at (320, 100) */
+    assert(PX_AT(fb_native, 320, 100, 2) == 10 && PX_AT(fb_native, 320, 100, 1) == 20 && PX_AT(fb_native, 320, 100, 0) == 30);
+    assert(PX_AT(fb_native, 321, 105, 2) == 0xF0 && PX_AT(fb_native, 321, 105, 1) == 0xC0 && PX_AT(fb_native, 321, 105, 0) == 0x10);
+    assert(PX_AT(fb_native, 322, 101, 2) == 125 && PX_AT(fb_native, 322, 101, 1) == 106 && PX_AT(fb_native, 322, 101, 0) == 23);
+    assert(PX_AT(fb_native, 323, 112, 2) == 0xF0 && PX_AT(fb_native, 323, 112, 1) == 0xC0 && PX_AT(fb_native, 323, 112, 0) == 0x10);
+    assert(PX_AT(fb_native, 324, 108, 2) == 125 && PX_AT(fb_native, 324, 108, 1) == 106 && PX_AT(fb_native, 324, 108, 0) == 23);
+    assert(PX_AT(fb_native, 327, 115, 2) == 125 && PX_AT(fb_native, 327, 115, 1) == 106 && PX_AT(fb_native, 327, 115, 0) == 23);
+    #undef PX_AT
+    nct_sim_destroy(hle_tci);
+
+    if (test_jit) {
+        NCTSimContext *hle_jit = nct_sim_create_ex(hle_nct, hle_sz, 1, NCT_SIM_ENGINE_JIT, &cbs, err, sizeof(err));
+        assert(hle_jit != NULL);
+        nct_sim_set_quality_mode(hle_jit, NCT_SIM_QUALITY_NATIVE);
+        assert(nct_sim_render_frame_ex(hle_jit, &in, 0.016f, true, fb_test, NCT_SIM_W * 4, true, &st));
+        assert(compare_fb_bgra(fb_native, fb_test) == 0 && "HLE JIT vs TCI mismatch!");
+        nct_sim_destroy(hle_jit);
+    }
+    free(hle_nct);
+    printf("  HLE round_rect / round_frame / STUB_HLE_TEXT_DRAW (Z8) OK!\n");
 
     free(fb_native);
     free(fb_test);

@@ -1,10 +1,15 @@
-# NCT模拟器 (NCTSimulator) v1.1.2
+# NCT模拟器 (NCTSimulator) v1.1.3
 
 面向 iOS 16+ / iOS 26 / iOS 27 的独立 `.nct` 座舱主题模拟器，内置 **ARM64 原生 JIT (`UnicornJIT.framework`) + 零 JIT 安全解释器 (`UnicornTCI.framework`) 双引擎** 与全新 **座舱工作台 UI**，完美兼容 TrollStore（巨魔）、StikDebug / SideJITServer 以及常规自签安装（未开 JIT 自动无感降级 TCI，绝不闪退）。
 
 - **Bundle ID**: `com.ninecockpit.nctsimulator`
 - **显示名称**: `NCT模拟器`
-- **当前版本**: `1.1.2`
+- **当前版本**: `1.1.3`
+
+## v1.1.3 模拟器深度性能优化（彻底解决真机卡顿）
+- **恢复 Apple Silicon 大核调度与 3 线程并行**：将模拟器渲染线程与 `dispatch_apply_f` 从小核受限的 `utility` QoS 恢复为 `default` QoS（仍严格让步于 `userInteractive` 主线程），TCI 并行度恢复为 3 worker，并**移除逐帧 `usleep` 限速**，显著提升零 JIT 帧率。
+- **补齐 `ncg_text_draw` 原生 HLE Hook 与热点光栅化加速**：补充 `STUB_HLE_TEXT_DRAW` 精确特征码（拦截重型主题每帧数千次字形绘制调用）；为 `hle_round_rect_common` 增加纯平内部 `memset`/整型快路径与空心边框跳空快路径；为 `NCG_FMT_Z8` 增加同锚点顺序线性解码；采用 Bayer 4 相隔行更新，消除扫屏波纹。
+- **双缓冲 UMA Metal 异步呈现**：升级为双 `MTLTexture` 异步 `metalQueue` 提交并跳过零脏条带静态帧，保证 60 FPS 满速渲染的同时维持 App 界面 120Hz 丝滑滚动。
 
 ## v1.1.2 界面丝滑优化与体验升级
 - **彻底解决 App 界面卡顿**：将 Metal 纹理上传与 `CAMetalLayer.nextDrawable()` 100% 移出主线程并增加非阻塞背压；拆分独立 `CockpitControls` 消除滑块/开关触发整页 SwiftUI 重绘；后台渲染与并行线程降为 `utility` QoS 并将主线程 HUD 唤醒频率由 60Hz 降至 2Hz。
